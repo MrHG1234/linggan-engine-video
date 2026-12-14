@@ -1,0 +1,123 @@
+// 一条作品的全部过程（补充说明 2 §1.3~1.6；2026-12-08 拍板 P4）：找爆款 → 用这条做（确认短页，确认前不花钱）
+// → 就按这个做（看原视频 → 文案 → 配音 → 一段段做，边做边改）→ 合成成片 → 成片。
+// 界面只讲结果和下一步，不讲正在怎么做；刷新 / 重开后状态完整恢复（数据全在服务端，推送 + 轮询兜底）。
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
+import { Heart, Clock, Play, Pause, Check, Wand2, RefreshCw, ListChecks, Download, Copy, RotateCcw, HardDriveDownload, FolderOpen, Volume2, ChevronDown, ChevronRight, Coins, Clapperboard, X } from 'lucide-react';
+import { get, post, put, patch } from '../lib/api.js';
+import { useApp, useProjectLive } from '../lib/store.jsx';
+import { Button, AsyncButton, Badge, Modal, Drawer, Empty, ErrorState, Skeleton, Progress, Alert } from '../components/ui.jsx';
+import Composer, { briefText } from '../components/Composer.jsx';
+import NewAssetBridge from '../components/NewAssetBridge.jsx';
+import RechargeModal from '../components/RechargeModal.jsx';
+import Find from './work/Find.jsx';
+import Making from './work/Making.jsx';
+import Done from './work/Done.jsx';
+import { count, secs } from '../lib/format.js';
+
+const active = (p, types) => p.jobs.some((j) => types.includes(j.type) && ['queued', 'running', 'waiting'].includes(j.status));
+
+export default function Work() {
+  const { id } = useParams();
+  const [p, setP] = useState(null);
+  const [err, setErr] = useState(null);
+  const load = useCallback(() => get(`/api/projects/${id}`).then((r) => { setP(r.project); setErr(null); }).catch(setErr), [id]);
+  useEffect(() => { setP(null); load(); }, [load]);
+  useProjectLive(id, load);
+  if (err) return <ErrorState error={err} onRetry={load} />;
+  if (!p) return <div className="col"><Skeleton h={40} w={320} /><Skeleton h={420} /></div>;
+  const props = { p, reload: load };
+  if (p.state === 'finding' || p.state === 'choosing' || !p.state) return <Find {...props} />;
+  if (p.state === 'ready') return <Confirm {...props} />;
+  if (p.state === 'done' || p.state === 'expired') return <Done {...props} />;
+  return <Making {...props} />;
+}
+
+function OriginalVideo({ p }) {
+  const sb = p.storyboard;
+  const bm = p.benchmarks.find((b) => b.id === p.selectedBenchmarkId) || p.benchmarks[0];
+  return (
+    <div className="orig-col">
+      <div className="player">{sb?.source?.url ? <video src={sb.source.url} poster={sb.source.cover} controls playsInline /> : <div className="orig-wait">{bm?.item?.cover && <img src={bm.item.cover} alt="" referrerPolicy="no-referrer" />}<span className="small"><span className="spinner" style={{ width: 14, height: 14 }} />正在看原视频…</span></div>}</div>
+      <div className="xs subtle">原视频{bm?.item?.title ? `：${bm.item.title}` : ''}</div>
+    </div>
+  );
+}
+
+/** 09b 确认要求：左边只放封面（不播、不下载），右边写一句就能改；进这一屏才在后台把原视频存下来。 */
+function Confirm({ p, reload }) {
+  const { toast, toastError } = useApp();
+  const [brief, setBrief] = useState(p.briefRaw || '');
+  const [pay, setPay] = useState(false);
+  const [ask, setAsk] = useState('');
+  const bridge = useRef(null);
+  const saveT = useRef(null);
+  const lbBusy = active(p, ['lookbook']);
+  const lb = p.lookbook;
+  const bm = p.benchmarks.find((b) => b.id === p.selectedBenchmarkId) || p.benchmarks.find((b) => b.status === 'selected') || p.benchmarks[0];
+  const url = bm?.item?.url || '';
+  const [gaveUp, setGaveUp] = useState(false); // 存了 3 次都没成：不再给「过会儿再试」，开始做时会重新下载
+  const saved = bm?.saved?.status || 'none';
+  // 进入确认要求页：排一次下载（幂等），开工时直接用这份
+  useEffect(() => {
+    if (!bm?.id) return;
+    post(`/api/projects/${p.id}/benchmarks/${bm.id}/fetch-source`).then(() => reload()).catch(() => {});
+  }, [bm?.id]);
+  useEffect(() => () => clearTimeout(saveT.current), []);
+  const onBrief = (v) => { setBrief(v); clearTimeout(saveT.current); saveT.current = setTimeout(() => put(`/api/projects/${p.id}/brief`, { brief: v }).then(reload).catch(() => {}), 800); };
+  const len = briefText(brief).length;
+  const cap = saved === 'ready' ? '原视频已经存好，开始做时直接用，不用再下载'
+    : saved === 'downloading' ? '正在存原视频，开始做时直接用'
+      : saved === 'failed' ? '这条原视频暂时打不开：可能被作者删了或设成了私密。还没开始花积分，建议换一条。'
+        : '这里只放封面：不下载、不在这里播原片；想看就点「去抖音看原视频」。';
+  return (
+    <div className="confirm2">
+      <div className="confirm2-l">
+        <div className="vf confirm2-cover">
+          {bm?.item?.cover ? <img src={bm.item.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <div className="pick-nocover">封面</div>}
+        </div>
+        <div className="confirm2-lrow">
+          <span className="sm ellipsis">选中的爆款{bm?.item?.title ? ` · ${bm.item.title}` : ''}</span>
+          {url && <a className="btn sm" href={url} target="_blank" rel="noreferrer no-referrer" referrerPolicy="no-referrer">去抖音看原视频</a>}
+        </div>
+        <div className="xs faint" style={{ lineHeight: 1.7 }}>{cap}</div>
+        {saved === 'failed' && <div className="row" style={{ gap: 8 }}>
+          <AsyncButton size="sm" variant="primary" onClick={async () => { await post(`/api/projects/${p.id}/unuse`); reload(); }}>换一条</AsyncButton>
+          {gaveUp ? <span className="xs faint">这次存不下来，点「就按这个做」时会重新下载</span>
+            : <AsyncButton size="sm" onClick={async () => { const r = await post(`/api/projects/${p.id}/benchmarks/${bm?.id}/fetch-source`); if (r?.saved?.status === 'failed') setGaveUp(true); else setTimeout(reload, 1200); }}>过会儿再试</AsyncButton>}
+        </div>}
+      </div>
+      <div className="confirm2-r">
+        <div className="h3">确认一下要求</div>
+        <div className="xs muted">要改就写一句，打 @ 选产品 / 人物 / 声音；不改就按这个做。</div>
+        <div className="confirm2-box">
+          <Composer value={brief} onChange={onBrief} onNew={(k, ins) => bridge.current?.open(k, ins)} placeholder="要改就写一句，打 @ 选产品 / 人物 / 声音。不改就按这个做。" />
+          <div className="confirm2-bar">
+            <span className="xs faint">ⓘ 小标签点 × 就能删；不写也能直接开始</span>
+            <span className="xs faint" style={{ marginLeft: 'auto' }}>{len} / 300</span>
+          </div>
+        </div>
+        {(lb?.url || lbBusy) && <div className="look">
+          <div className="look-img">{lbBusy ? <div className="skeleton" style={{ aspectRatio: '9/16' }} /> : <img src={lb.url} alt="形象预览" />}</div>
+          <div className="col gap-2 grow"><b>形象预览</b><div className="xs muted">{lbBusy ? '形象预览正在出，好了就能开始' : '换好后的人和产品大概是这个样子。不满意就说一句重出。'}</div>
+            {!lbBusy && <div className="row"><input className="input" value={ask} onChange={(e) => setAsk(e.target.value)} placeholder="比如：笑容自然一点" /><AsyncButton icon={RefreshCw} onClick={async () => { await post(`/api/projects/${p.id}/lookbook`, { instruction: ask }); setAsk(''); reload(); }}>重出</AsyncButton></div>}</div>
+        </div>}
+        <div className="xs muted">确认后开始：先看原视频，再写文案、配音，一段一段做出来。</div>
+        <div className="confirm2-foot">
+          <span className="xs faint">这一步不扣积分；开始做以后按实际用量扣</span>
+          <div className="row" style={{ gap: 10 }}>
+            <AsyncButton size="lg" onClick={async () => { await post(`/api/projects/${p.id}/unuse`); reload(); }}>换一条</AsyncButton>
+            <AsyncButton variant="primary" size="lg" onClick={async () => {
+              clearTimeout(saveT.current);
+              try { await post(`/api/projects/${p.id}/start`, { brief }); reload(); }
+              catch (e) { if (e.code === 'INSUFFICIENT_CREDITS' || e.status === 402) { setPay(true); toast({ kind: 'warning', title: '积分不够，充值后再开始' }); } else toastError(e); }
+            }}>就按这个做</AsyncButton>
+          </div>
+        </div>
+      </div>
+      <NewAssetBridge ref={bridge} />
+      <RechargeModal open={pay} onClose={() => setPay(false)} />
+    </div>
+  );
+}
+

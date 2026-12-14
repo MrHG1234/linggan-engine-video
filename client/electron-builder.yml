@@ -1,0 +1,38 @@
+# 客户端安装包配置（scripts/package-mac.sh / package-win.sh 调用）。不签名时产物可在本机测试；正式分发前配置签名/公证。
+appId: com.lingjing.video.client
+productName: 灵感引擎·短视频版
+copyright: Copyright © 2026
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - build/offline.html
+  - package.json
+  - "!**/*.map"
+extraResources:
+  - from: release-res/bin
+    to: bin
+  - from: release-res/chromium
+    to: chromium
+    filter: ["**/*"]
+asar: true
+electronVersion: 33.4.11   # 与根 node_modules 里安装的 Electron 一致
+mac:
+  category: public.app-category.video
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+  identity: null            # 设置 CSC_LINK / CSC_KEY_PASSWORD 并删掉这一行即可签名
+  hardenedRuntime: true
+  extendInfo:
+    LSUIElement: false
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: 灵感引擎·短视频版

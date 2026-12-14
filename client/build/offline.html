@@ -1,0 +1,17 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>灵感引擎·短视频版</title>
+<style>body{margin:0;height:100vh;display:grid;place-items:center;background:#0B0B10;color:#EDEDF2;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.c{max-width:420px;width:100%;text-align:center}.t{font-size:22px;font-weight:600;margin-bottom:10px}.d{color:#9A9AAE;line-height:1.7;font-size:14px}
+input{width:100%;box-sizing:border-box;margin-top:18px;padding:12px 14px;border-radius:10px;border:1px solid #2A2A36;background:#15151D;color:#fff;font-size:14px}
+button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:10px;background:#7C5CFF;color:#fff;font-size:15px;cursor:pointer}
+button.ghost{background:#1D1D27}.sep{margin:28px 0 0;border-top:1px solid #23232E;padding-top:20px}.ok{color:#22C55E;font-size:13px;margin-top:10px;min-height:18px}</style></head>
+<body><div class="c">
+<div class="t" id="title">暂时连不上服务器</div><div class="d" id="desc">请检查网络，或确认服务器地址是否正确。连上后会自动打开工作台。</div>
+<input id="u" placeholder="服务器地址，例如 https://video.example.com"><button onclick="window.ljClient&&ljClient.setServer(document.getElementById('u').value)">重新连接</button>
+<div class="sep"><div class="d">登录工作台后客户端会自动连上。没有自动连上时，在工作台「账号与设备」里点「获取配对码」，粘贴到这里：</div>
+<input id="code" placeholder="粘贴配对码"><button class="ghost" onclick="pair()">手动配对</button><div class="ok" id="ok"></div></div>
+</div>
+<script>
+if (new URLSearchParams(location.search).get('settings')) { document.getElementById('title').textContent = '连接设置'; document.getElementById('desc').textContent = '修改服务器地址，或手动配对这台电脑。'; }
+window.ljClient && ljClient.state().then(s => { document.getElementById('u').value = s.serverUrl; if (s.connected) document.getElementById('ok').textContent = '这台电脑已连接'; });
+async function pair() { const v = document.getElementById('code').value.trim(); if (!v || !window.ljClient) return; const s = await ljClient.pair(v); document.getElementById('ok').textContent = s.paired ? '已配对，正在连接…' : '配对没成功，请重新获取配对码'; }
+</script></body></html>

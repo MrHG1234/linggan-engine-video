@@ -1,0 +1,54 @@
+/* 01 登录 · 02 首次选行业（按《理想成品流程图》01 / 02 屏；两屏都没有侧栏） */
+
+/* —— 01 登录 —— */
+.login { min-height: 100vh; display: grid; grid-template-columns: 1.25fr 1fr; }
+.login-l { position: relative; overflow: hidden; padding: 64px 0 0 76px; }
+.login-l .mark { width: 42px; height: 42px; border-radius: 12px; background: var(--brand-grad); display: grid; place-items: center; color: #fff; flex: none; }
+.login-sub { font-size: 12.5px; color: var(--text-3); }
+.login-h1 { font-size: 40px; line-height: 1.25; font-weight: 800; letter-spacing: -.02em; margin-top: 56px; }
+.login-sub2 { margin-top: 14px; font-size: 16px; color: var(--text-2); }
+.login-demo { display: flex; gap: 18px; align-items: flex-end; margin-top: 46px; }
+.login-arrow { color: var(--lav); margin-bottom: 120px; flex: none; }
+.demo { display: flex; align-items: center; justify-content: center; }
+.demo.a { background: linear-gradient(160deg, #3a2f45, #241d2c); }
+.demo.b { background: linear-gradient(160deg, #6a3f52, #40305c); }
+.demo-tx { display: flex; flex-direction: column; gap: 4px; text-align: center; padding: 0 10px; }
+.demo-tx span { font-size: 13px; font-weight: 700; color: #fff; opacity: .92; }
+.demo-cap { margin-top: 8px; text-align: center; color: var(--text-3); }
+.demo-cap.on { color: var(--lav); }
+.login-r { display: grid; place-items: center; padding-right: 40px; padding-left: 20px; }
+.login-card { width: 400px; padding: 36px 34px; border-radius: 22px; background: var(--glass); border: 1px solid var(--gline); box-shadow: 0 20px 50px rgba(0, 0, 0, .5), inset 0 1px 0 rgba(255, 255, 255, .06); }
+.login-card-h { font-size: 21px; font-weight: 800; }
+.login-card-s { color: var(--text-2); font-size: 13px; margin-top: 4px; }
+.login-label { display: block; font-size: 13px; color: var(--text-2); margin: 20px 0 6px; }
+.login-in { width: 100%; height: 42px; border-radius: 11px; border: 1px solid var(--border-strong); background: var(--surface-3); padding: 0 14px; font-size: 14px; color: var(--text); outline: none; }
+.login-in::placeholder { color: #6c6c7a; }
+.login-in:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(124, 108, 255, .18); }
+.login-row { display: flex; align-items: center; justify-content: space-between; margin-top: 14px; gap: 10px; }
+.login-remember { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); background: none; border: 0; cursor: pointer; padding: 0; }
+.login-forgot { font-size: 13px; color: var(--lav); background: none; border: 0; cursor: pointer; padding: 0; }
+.login-hint { margin-top: 10px; font-size: 12.5px; color: var(--gold); }
+.login-err { margin-top: 10px; font-size: 12.5px; color: var(--danger); }
+.login-btn { width: 100%; margin-top: 20px; }
+.login-foot { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--gline); text-align: center; font-size: 13px; color: var(--text-2); }
+.login-legal { margin-top: 14px; text-align: center; font-size: 11.5px; color: var(--text-3); }
+@media (max-width: 980px) { .login { grid-template-columns: 1fr; } .login-l { display: none; } .login-r { padding: 40px 20px; } }
+
+/* —— 02 首次选行业 —— */
+.welcome2 { min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 54px 24px 40px; }
+.welcome2-h { font-size: 30px; font-weight: 800; letter-spacing: -.02em; }
+.welcome2-s { color: var(--text-2); margin-top: 8px; font-size: 15px; text-align: center; }
+.welcome2-about { width: 906px; max-width: 100%; margin-top: 26px; }
+.welcome2-label { font-size: 13px; color: var(--text-2); margin-bottom: 8px; }
+.welcome2-foot { width: 906px; max-width: 100%; margin-top: 26px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+@media (max-width: 1100px) { .welcome2-about, .welcome2-foot { width: 100%; } }
+
+/* 行业大卡片：170×132、5 列 */
+.ind-grid { display: grid; grid-template-columns: repeat(5, 170px); gap: 14px; margin-top: 34px; }
+@media (max-width: 1000px) { .ind-grid { grid-template-columns: repeat(3, 170px); } }
+.ind-card { position: relative; height: 132px; padding: 18px; text-align: left; border-radius: 12px; background: var(--panel-2, #1c1c26); border: 1.5px solid var(--border); cursor: pointer; color: var(--text); transition: border-color var(--dur), background var(--dur), transform var(--dur-fast); }
+.ind-card:hover { transform: translateY(-1px); border-color: var(--border-strong); }
+.ind-card.on { border-color: var(--accent); background: rgba(255, 59, 92, .09); }
+.ind-check { position: absolute; right: 12px; top: 12px; }
+.ind-name { font-weight: 700; font-size: 16px; margin-top: 12px; }
+.ind-hint { font-size: 11.5px; color: var(--text-3); margin-top: 2px; }

@@ -1,0 +1,32 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 工作。
+
+【本轮唯一任务】
+阅读并严格执行：
+docs/短视频版-20261208拍板变更说明.md
+
+同时只读参考（不要整份重写除非方案需要改一句结论）：
+- docs/短视频版-拆解与后端成本说明-20261207.md
+- docs/短视频版-生产架构与AI决策流程-20261208.md
+- docs/DECISIONS.md
+- docs/PROMPTS.md
+- server/src/pipeline/find.js、analyze.js、render.js、compose.js、make.js
+- server/src/routes/works.js
+- server/src/config.js
+- server/src/prompts/index.js
+- server/src/pipeline/texts.js
+- server/src/providers/（audioSep / video）相关
+
+【交付】
+1) 先写审阅：有无阻塞问题；冲突/风险列表。
+2) 若无阻塞（或仅有可自行默认的小点并写明默认）：写出落地方案（分 phase、文件级、验收）。
+3) 写出 WorkBuddy 可直接执行的提示词（分 phase，自包含）。
+4) 落盘：
+   - docs/短视频版-20261208拍板-Claude审阅与落地方案.md
+   - docs/短视频版-20261208拍板-WorkBuddy执行提示词.md
+
+【禁止】
+- 不要改业务代码（server/client/web 等）
+- 不要 push、不要读 .env / 密钥、不要付费 API、不要登录抖音、不要 sudo
+- 不要删除用户数据
+
+质量优先。写完在 stdout 用中文简短汇报：结论（有无阻塞）+ 两个文件路径 + 分了几个 phase。

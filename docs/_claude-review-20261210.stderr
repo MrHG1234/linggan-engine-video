@@ -1,0 +1,1 @@
+安全策略限制：当前仅支持官方 Claude Code 交互终端（claudex）及 VS Code / Cursor 官方扩展使用，已禁止第三方 Agent、Agent SDK（sdk-ts/sdk-py/sdk-cli）及非交互批量脚本调用。

@@ -1,0 +1,168 @@
+【R9-6 修补：H1 / H2 / H3 + M-1 / M-3 + M-2 改图 + 补测试】
+
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 开发代码。本轮是 R9 的收尾小修补，修完再做实机联调。
+
+== 基线与提交 ==
+- 分支 main，基线 HEAD = 46f74bc（R9-5b）。R9 的 6 个提交都还没推送，本轮也不推送。
+- 开工先跑：`git rev-parse --short HEAD`（必须是 46f74bc，不是就停下来汇报）、`git status --short`（已跟踪文件应无改动；未跟踪的 docs/_r9-*、docs/_sb*、docs/_拍板-*、docs-for-guide.tgz 等不要动，也不要加进提交）。
+- 本轮做完只提交 1 个 commit，消息：`R9-6 修 H1/H2/H3 与中风险副作用`。只 `git add` 你改过的已跟踪文件和本轮新增的测试文件。
+
+== 硬性约束 ==
+- 不读、不改 .env 和任何密钥；不调任何付费或真实外部接口（只用 mock）。
+- 不 sudo；不动正式数据目录 .data；不 push；不新建分支。
+- 不占 8787 / 8789 / 8790 / 5173 端口（e2e 自己用临时端口和临时数据目录）。
+- 不做：20 积分门槛代码、改 SHOT_VISION_FRAMES 默认值、接曲库、按 usage 改扣费、@场景 / @文案、打开 LOOKBOOK_ENABLED、数据迁移、大重构。
+- 客户可见文案：统一说「对口型」（不说「对嘴型」）；不得出现 小样 / 拆解 / 高清 / 出高清 / 定妆 / 候选 / 搜索词 / 关键词 / 提示词 / 模型 / 成本 等（以 server/test/ui-wording.test.js 的 BANNED 为准）。本轮新文案照抄下面给的原句。
+- Node：先 `export PATH=~/.local/node/bin:$PATH`。
+
+== 第 0 步：先读 ==
+1. 通读 `docs/短视频版-20261208-R9-6修补方案-Claude.md`（下称「方案」）。它写了每条的证据行号、目标行为、改法、测试。本提示词是执行清单；细节以方案为准。
+2. 方案里的行号是 46f74bc 上的；动手时以你读到的代码为准。方案和代码对不上时，以代码为准，按方案的「目标行为」实现，并在汇报里说明。
+3. 不需要读聊天记录；也不必再读复查报告全文（方案已摘要）。
+
+== 第 1 步：H1 找爆款进行中也能「用这条做」（方案 §2.1）==
+1. server/src/pipeline/flow.js
+   a. 新增 `stopFind(pid)`：找本作品顶层进行中（queued/running/waiting）的 plan_keywords、find_benchmarks，逐个 `queue.cancel(id)`；对 find_benchmarks 那个任务，不 await 地调用
+      `S.bridge.call(p.account_id, 'find.end', { platform: p.platform || 'douyin', accountId: job.payload?.platformAccountId || null, sessionId: job.id }, { jobId: job.id, timeoutMs: 30000 }).catch(() => {})`
+      （调用形状照抄 server/src/pipeline/find.js 里的 `call()`；目的：释放客户端「同一抖音号同时只允许一个找对标会话」的锁，见 client/src/adapters/common/throttle.js beginFind/endFind）。
+   b. `after()` 里 plan_keywords 自动排 find 的那行，加条件 `p.state === 'finding'`。
+2. server/src/routes/works.js `/use`
+   a. 允许 state 为 finding / choosing / ready（没有 state 按 choosing）；其它状态仍报「这条作品已经开始制作了，可以「再做一条」」。
+   b. state 为 finding 时：先 `S.flow.stopFind(p.id)`；再执行原有的事务（选中→selected，其余→candidate，state→ready，按原逻辑处理 storyboard）；然后 `S.setFindProgress(p.id, { status: 'done', text: \`给你找到 ${n} 条同行爆款，挑一条喜欢的\`, picked: n, risk: null })`，n = 该作品 benchmarks 里 found/candidate/selected 的行数。
+   c. 不排任何任务、不扣费（保持现状）。
+3. server/src/pipeline/find.js
+   a. 循环里插入 'found' 行之前：`S.project(p.id).state !== 'finding'` 就不插。
+   b. 循环结束后、进入 review 评审之前：state 已不是 finding → try { await call('find.end', { sessionId: ctx.job.id }, 30000) } catch {}，然后 `return { skipped: true, reason: '客户已选好' }`（不评审、不落库、不改 state、不发通知）。
+   c. 落库事务 `db.tx(...)` 之前再查一次 state，不是 finding 同样 find.end 后返回。
+4. 前端不用改。
+
+== 第 2 步：H2 合成成片先等配音和对口型（方案 §2.2）==
+1. server/src/pipeline/compose.js：导出 `voiceLineHash(text, voiceId, speed)` 和 `staleVoiceLines(S, p, sc)`（返回配音 hash 和当前文字对不上的句子下标；voiceId / speed 的取法与 voiceHandler 完全一致：`settings.voiceId || tts.voices[0].id`、`settings.voiceSpeed || 1.0`；空文字的句子不算）。voiceHandler 改用 voiceLineHash，行为不变。
+2. server/src/pipeline/render.js finalizeHandler（保留现有 precheck 步骤和整体结构）：
+   a. 一进来先查：本作品有没有进行中（queued/running/waiting）的 voice 或 segment_post（不管顶层还是子任务；finalize 自己排的子任务也算）。有就 `ctx.yield`（mock 500ms、真实 5000ms），进度「配音和对口型更新中」；如果这些任务全是 waiting（暂停 / 等充值），间隔 10000ms，进度「等你点「继续」或充值后接着合成」。
+   b. 补配音条件改为 `staleVoiceLines(S, p, sc).length > 0`。需要就排子任务 voice：payload `{ projectId, quiet: true }`，幂等键 `${ctx.job.id}:voice:${fp}`，fp = 对不上那些句子的 voiceLineHash 拼起来再取 sha1 前 10 位。没结束就 yield；结束但不是 succeeded → 抛 `NonRetryableError(ERR.PROVIDER_ERROR, '配音没完成，可以再点一次「合成成片」')`。
+   c. 逐段：已选版本 voice_hash ≠ 最新段指纹时，先查有没有任何进行中的、payload.candidateId 相同的 segment_post（`json_extract(payload,'$.candidateId')=?`，不限父任务）；有就 yield 等它；没有才 enqueueChild（幂等键保持 `${ctx.job.id}:post:${s.id}:${vh}`）。等完仍不一致只 warn（保持现状）。进度文案改成「第 N 段按最新配音对口型」。
+   d. 从第 a 步检查到 enqueueChild(compose) 之间不要引入任何 await，并在代码里加一行注释说明原因（保证检查和入队之间插不进新的改文案请求）。
+   e. 整个 run 用 try/catch 包住：只在 `e instanceof NonRetryableError` 时把作品 state 改回 'making'，并 `S.notify(account, { projectId, kind: 'action', title: '合成没完成，可以再点一次「合成成片」', body: e.message })`，然后 `throw e`。YieldSignal / WaitSignal / CancelledError 等原样抛出，不要回滚。
+3. server/src/pipeline/render.js segmentPostHandler：在已有 `if (!c || c.status !== 'succeeded')` 之后加：若 `c.voice_hash === segVoiceHash(latestScript(S, p.id), seg) && c.preview_key`，直接 `return { skipped: true, reason: '已按最新配音对好' }`（不调对口型、不扣费）。
+4. server/src/pipeline/flow.js segmentPost：入队前若已有进行中的、candidateId 相同的 segment_post（不限父任务），直接返回那个 job；否则照旧入队（`Date.now()` 的幂等键保留）。
+5. 合成中不收改文案 / 改配音：state === 'finalizing' 时以下接口返回 400「正在合成成片，好了再改」：
+   - server/src/routes/index.js：PATCH /api/projects/:id/script/lines/:idx、POST /api/projects/:id/voice
+   - server/src/routes/works.js：POST /api/projects/:id/revise（所有 target）
+   /finalize 路由里「配音过期另起 voice」那一行保留不动。
+6. web/src/pages/Work.jsx（制作页）：
+   a. 合成成片按钮：`const syncing = active(p, ['voice', 'segment_post'])`；syncing 时按钮 disabled，文字换成「配音更新中，好了就能合成」。只看进行中的任务，不要用 pendingVoice / voiceStale 置灰（配音或对口型失败后它们会一直为真，按钮会永远点不了）。
+   b. 点「合成成片」时：先把文案里所有在途的保存等完（给 saveLine 加一个 ref，记住每句在途的 promise），再把本地改了但没保存的句子（lines[i].text !== sc.lines[i].text）逐句 await patch，全部完成后才 post /finalize。
+   c. finalizing 时文案 textarea 设为 readOnly。
+
+== 第 3 步：H3 残留检查 fail-closed（方案 §2.3）==
+1. server/src/pipeline/analyze.js
+   a. 把 bgm 步骤 `ctx.step('bgm', async () => {...})` 的函数体抽成导出函数 `separateBgm(S, ctx, { manifest, meta, prefix, sentences }, deps = { probe, meanVolume })`，步骤里调用它；除下面两点外行为不变。
+   b. 转文字失败：warn「伴奏检查没做成，成片改用节奏相近的音乐」并 `return { key: null, fallback: '检查没完成' }`（不再「按没有残留处理」）。
+   c. checkSeparatedBgm：duration 或 srcDuration 不是有限数 → `{ ok: false, reason: '时长不对' }`；meanDb 为 null 或不是有限数 → `{ ok: false, reason: '检查没完成' }`。阈值 BGM_CHECK 不改。
+2. 文档：docs/DECISIONS.md D75 行追加「检查做不了 = 不用：转文字 / 探测时长 / 测音量任何一项失败都按不过关处理，回退相近音乐（R9-6）」；docs/ARCHITECTURE.md §14.3 表下补同一句，并把「检查没完成」加进「其它回退原因」。
+
+== 第 4 步：M-1 方舟兜底选轨收紧（方案 §2.4）==
+server/src/providers/misc/index.js parseArkSepResult：
+1. 先排除不能当伴奏的轨：type（小写）属于 composite / mix / mixed / original / speaker / vocal / vocals / voice / speech，或 description 匹配 /人声|说话|口播|原音|原声|混合|vocal|speech|voice|mix/i。
+2. 剩下的轨里先找 type==='bgm'，再找 description 或 type 匹配 /背景|伴奏|bgm|music|accompaniment/i。
+3. 还没找到时兜底：只有当剩下的轨每一条都有非空 type 时才取第一条；任何一条没有 type → 返回 `{ status: 'failed', error: '没有返回伴奏轨' }`。只有一条轨仍判失败。
+4. 更新函数注释。
+
+== 第 5 步：M-3 确认页删 @ 真的生效（方案 §2.5）==
+1. server/src/services.js：`applyBrief(projectId, raw, { clearMissing = false } = {})`。clearMissing 为真时，用「上一次」的 p.mentions 判断，只清上一次由 @ 带进来的东西：
+   - 上次 @ 的产品 id === p.product?.productId，且这次没 @ 产品 → product = {}；
+   - 上次 @ 的人物 id === p.person?.portraitId，且这次没 @ 人物 → person = null；同时若 settings.voiceId === 'clone:' + 那个人物 id 且这次没 @ 声音 → 删除 settings.voiceId；
+   - 上次 @ 的声音 id === settings.voiceId，且这次没 @ 声音 → 删除 settings.voiceId；
+   - p.mentions 为空时什么都不清。
+   建议把「算出要清什么」写成纯函数（例如 `briefClearPatch(prevMentions, project, mentions)`）方便单测。
+2. server/src/routes/works.js 传 `{ clearMissing: true }` 的地方：POST /api/works（创建）、/batch、PUT /brief（仅当 p.state 为 ready 或 choosing；其它状态照旧只改文字不清）、/start（带 brief 时）。/again 和制作中的 /revise 不传。
+
+== 第 6 步：M-2 流程图「20 积分门槛」改成和代码一致（方案 §2.6）==
+统一口径：不设 20 积分门槛；每一笔花积分之前查余额，不够这一笔就停下，提示「余额不足，充值后继续」，做好的都保留，充值到账后自动接着做；点「用这条做」进确认页、在确认页改要求都不查不扣。
+1. docs/理想成品流程图/index.html（行号以 46f74bc 为准，自己 grep「20」核对）：
+   - 侧栏 04 和 04 标题：「积分不足 20」→「积分不足」；
+   - 03 calls 第 3 条：删掉「先查积分够不够 20」，「积分不足 20：04 积分不足」→「余额不够第一笔：04 积分不足」；
+   - 03→04 箭头小字「积分不足 20 时」→「余额不够时」；
+   - 04 说明改为：「不设 20 积分门槛。每一笔花积分之前查余额（找爆款一开始就会用到一点积分）；不够这一笔就停下，提示充值，作品和已经找到的都保留，充值到账后自动接着做。点「用这条做」进确认页、在确认页改要求，都不查也不扣。」
+   - 04 弹窗：标题 →「余额不足，充值后继续」；正文 →「你现在有 0 积分。充值到账后会自动接着找，之前做的作品都还在。」；该屏 data-pts="8" 改成 "0"；按钮不变；
+   - 04 底部注 →「不写门槛数字，也不说这条大概要多少积分。」
+   - 09b calls 第 1 条：删掉「先查积分够不够 20（不够同 04）」，改为「之后每一笔花积分前都会查余额，不够就停在那一步（见 20）」；
+   - 计费阶段说明：改为「界面上只有积分；只按真实发生的扣；每一笔花积分前都查余额（不设 20 积分门槛），不够就停在那一步、充值后自动接着做（见 04、20）。」
+2. docs/理想成品流程图/assets/flow.js：节点「积分不足 20」→「积分不足」；边标签「不足 20」→「余额不够」（坐标不动）。
+3. docs/理想成品流程图/README.md：屏幕清单里「04 积分不足 20」→「04 积分不足（每一笔前查余额，不设 20 门槛）」；「已废止 / 已取代的部分」声明末尾加一句「第二轮里的「20 积分门槛」已取消，见 R9-6」。第二轮历史记录正文不改。
+4. web/src/pages/Work.jsx 找爆款页（Find 组件）：在 risk 那几条 Alert 附近加上
+   `{p.needCredits && <Alert tone="warning" icon={Coins} title="余额不足，充值后继续" action={<Button size="sm" variant="primary" onClick={() => nav('/credits')}>去充值</Button>}>已经找到的都保留着，充值后会自动接着找。</Alert>}`
+   （Coins 已在文件顶部导入；Find 里已有 nav）。
+5. 不加任何门槛代码。
+
+== 第 7 步：顺手小项（方案 §2.8 O-1～O-5，都做）==
+1. O-1 统一「对口型」：server/src/billing/index.js CUSTOMER_KIND.lipsync → '对口型'；server/src/customer-text.js CUSTOMER_JOB_LABELS.segment_post → '对口型'；render.js finalize 进度文案（见第 2 步 c）。做完 `grep -rn "对嘴型" server/src web/src` 应为 0。
+2. O-2 /start 只接受 state==='ready'；其它状态直接返回 `{ project: await projectView(S, p.id) }`，不改状态、不排任务。
+3. O-3 POST /api/projects/:id/lookbook 开头：`if (!cfg.lookbook?.enabled) throw bad('形象预览没有打开')`。
+4. O-4 文档 / 注释：render.js 里「文字后期按原片样式叠加」注释 →「文字后期按全片风格锚统一排版叠加」；ARCHITECTURE §9「3 条对标」→「5 条」，§10 删掉 billing/quote.js 的引用；根目录 PROGRESS.md「约省 580」→「约省 600」，第二轮「怎么验证」块开头加「（历史，已过时，见文末 R9）」；DECISIONS D46 / D53 / D54 / D64 行末补「→ 见 D76 / D71 / D71 / D68（2026-12-08）」（已有指向的只追加缺的那个）。
+5. O-5 POST /api/projects/:id/benchmarks/:bid/analyze：state 不在 making / finalizing / done 时 `throw bad('先在确认页点「就按这个做」')`。
+（方案里的 O-6～O-9 本轮不做。）
+
+== 第 8 步：测试 ==
+单测（node:test，沿用现有文件的写法；拿不到完整 services 时用假 S / 假 queue，或测抽出来的纯函数）：
+1. works.test.js
+   - flow.after('plan_keywords') 在 state='ready' 时不排 find；在 'finding' 且 auto_mode 时排；
+   - stopFind：cancel 了 plan_keywords 和 find_benchmarks，且调用了一次 bridge.call(…, 'find.end', …)；
+   - M-3 四组：上次 @产品+@人物(带克隆声音) 这次全删 → product={}、person=null、voiceId 删除；换成另一个 @产品 → 换新不清空；clearMissing=false → 不清；p.mentions 为空 → 不清；
+   - 形象预览开关打开（单元级）：cfg.lookbook.enabled=true + 有 storyboard + product.assetIds → lookbookIfReady 排 lookbook；已有进行中 lookbook → 不重复；没有人/货 → 不排。
+2. pipeline.test.js（或新建 server/test/finalize.test.js）
+   - staleVoiceLines：改一句只返回那句；换 voiceId 或 speed 全部返回；空文字不算；
+   - segmentPostHandler：候选 voice_hash 已等于最新段指纹且有 preview_key → skipped，lipsync.sync 没被调用、recordCost 没被调用；
+   - flow.segmentPost：同 candidateId 已有进行中任务 → 返回同一个 job id；
+   - finalizeHandler 抛 NonRetryableError 时 state 回到 making 并发了通知（能用假 S 构造就测；构造成本太高就在汇报里说明，并保证 e2e 覆盖主路径）。
+3. audio-sep.test.js
+   - checkSeparatedBgm：duration:null → 时长不对；duration:NaN → 时长不对；meanDb:null → 检查没完成；原 6 组断言不变；
+   - separateBgm：ASR 抛错 → key===null、fallback==='检查没完成'，且没写 `${prefix}_bgm.m4a`；deps.probe 抛错 → key===null；三项都正常、转文字为空 → 有 key；
+   - parseArkSepResult：[speaker, composite] → failed；[{url,description:'人声'},{url,description:'原音频'}] → failed；[{type:'composite',description:'含背景音乐的混合音频',url},{type:'speaker',url}] → failed；[{type:'speaker',url:'a'},{type:'sfx',url:'b'}] → succeeded 'b'；原有断言不变。
+
+e2e（scripts/e2e-mock.mjs）：
+4. 新增 ②b（放在 ② 之后、③ 之前，用一条新作品，不动 ③～⑥ 用的那条）：
+   - POST /api/works 新建；复用 ① 的验证弹窗自动处理写法；
+   - 轮询到 benchmarks.length ≥ 1 且 findProgress.status !== 'done'，立刻 POST /use 第一条；
+   - 断言：state==='ready'；3 秒内该作品 find_benchmarks / plan_keywords 都没有 queued/running/waiting；再等 3 秒 state 仍 ready、选中那条仍 selected；analyze_benchmark / lookbook / write_script / render 任务数为 0；积分明细没有新出现「看原视频」或「第 N 段」；
+   - POST /unuse → state==='choosing'、findProgress.status==='done'、至少 1 条；
+   - 日志：「找爆款进行中点用这条做 → 停在确认页、找爆款已停 ✓」；
+   - 抓不到「进行中」时：调小轮询间隔，或只在 e2e 内调慢 mock 找爆款节奏；不要放宽断言；
+   - 后面 ⑦「批量做：新找一批」必须照常跑通（证明抖音号会话锁已释放）；⑥ 若有作品数量 / 状态断言，按 id 排除 ②b 这条。
+5. 改写 ⑤ 开头：PATCH 一句后不再等配音和对口型跟上，立刻 POST /finalize；紧接着再 PATCH 同一句，期望 400 且错误文案含「正在合成成片」。等成片完成后，在原有 a～e 断言基础上加：
+   - d2：改过那句 pendingVoice === false，且 scripts.voice 里那句的 hash === voiceLineHash(newText, voiceId, speed)；
+   - f：PATCH 之后，那句覆盖的段在 cost_ledger 里 kind='lipsync' 的记录恰好 1 笔（该段有人脸且 mock 对口型开着时；否则 ≤1）；
+   - 日志改成「改一句后立刻合成：成片那句声音 / 字幕 / 嘴型都是新的 ✓，合成中改字被拦 ✓，这一段对口型只扣 1 笔 ✓（合成子任务：…）」。
+   ④ 里「直接改字 → 配音和嘴型自动跟上」的场景保留（它覆盖配音好了以后自动补对口型）。
+6. 可选：② 里加一步「确认页 PUT /brief 去掉 @产品 → 作品 product.productId 为空」，然后**必须** PUT 回原 brief 再继续，避免影响 ③ 之后的断言。
+
+== 第 9 步：文档同步（和代码同一个提交）==
+1. docs/DECISIONS.md
+   - D71 行追加：「R9-6：合成前先等进行中的配音和对口型；有任何一句配音对不上就补配；同一版同一份配音只对一次口型（已对好就跳过）；合成中不收改文案」；
+   - D75：见第 3 步；
+   - 新增 D77（R9-6 修补口径）：① 找爆款进行中也能「用这条做」，会停掉找爆款并释放抖音号会话；② 确认页删掉 @ 就真的去掉上次 @ 进来的产品 / 人物 / 声音（只在开始制作前）；③ 不设 20 积分门槛，逐笔查余额；④ 合成成片失败回到制作页、可再点。格式照抄 D76 那一行的列。
+2. docs/ARCHITECTURE.md：§9 流水线表「合成成片」一行和 §10「每段直出 720p + 合成成片」段落里的 finalize 描述改为「先等进行中的配音 / 对口型 → 配音有对不上的就补配 → 逐段比 voice_hash（同一版有进行中的对口型就等它）→ compose」；§14.3 见第 3 步。
+3. docs/MAC_TEST_PLAN.md §5.7：
+   - ① 第 2 条改为「改一句后立刻点合成成片：成片那句的声音、字幕、嘴型都是新的；积分明细里那一段只多 1 笔对口型」；
+   - ③ 开头加「R9-6 已修残留检查放行和兜底选轨，可以开始联调」；
+   - ④ 加「结论出来前要稳，可先在 .env 设 SHOT_VISION_FRAMES=3」和一张记录表（原片 / 档位 / 残字段数 / type=text 问题数）；
+   - ⑥ 加「找爆款进行中点「用这条做」：直接进确认页，找爆款停下；回列表后能「换一批」；之后再「一键找爆款」不报「这个抖音号正在执行另一个找对标任务」」。
+4. 根目录 PROGRESS.md：R9 一节末尾加「R9-6」一条（改了什么、单测条数 107 → N、e2e 新断言）；开头总览那行的提交数按实际改。
+5. 本轮不改 server/src/prompts/；若误改了，必须重跑 `node scripts/gen-prompts-doc.mjs` 并确认 docs/PROMPTS.md 同步。
+
+== 第 10 步：自测 ==
+1. `npm test` 全绿（记下总条数）。
+2. `npm run e2e` 全绿（约 80～120 秒）。偶发端口冲突（EADDRINUSE）就重跑一次，并在汇报里写明。
+3. `grep -rn "20 积分\|不足 20\|够不够 20\|至少需要 20" docs/理想成品流程图/index.html docs/理想成品流程图/assets/flow.js docs/理想成品流程图/README.md`：只剩 README 第二轮历史记录里的几处。
+4. `grep -rn "对嘴型" server/src web/src` 为 0。
+5. `git status --short`：已跟踪改动都在预期文件里；未跟踪的 docs/_r9-* 等没被加进暂存区。
+6. 提交：`git commit -m "R9-6 修 H1/H2/H3 与中风险副作用"`（按仓库惯例附 Co-Authored-By 行）。提交后 `git log --oneline -2` 确认父提交是 46f74bc。不 push。
+
+== 汇报格式（中文，简短）==
+1. 提交：hash + 消息 + 改动文件清单（按 代码 / 测试 / 文档 分组）。
+2. 逐条结果：H1 / H2 / H3 / M-1 / M-3 / M-2 / O-1～O-5，每条一两句「改成了什么」。
+3. 自测：npm test 条数（107 → N）与结果；npm run e2e 结果和新增的关键日志原文；grep 检查结果。
+4. 与方案不一致的地方：逐条写「方案怎么说 / 代码实际怎样 / 我按什么做了、为什么」（以代码为准）。
+5. 没做或做不到的：写清原因（例如某个单测构造成本太高，改由 e2e 覆盖）。
+6. 确认：没读密钥、没调付费接口、没动 .data、没 push、没占 8787 / 8789 / 8790 / 5173。

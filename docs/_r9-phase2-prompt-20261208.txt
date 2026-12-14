@@ -1,0 +1,96 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 工作。这一轮是「R9-2」。前提：R9-1 已提交，npm test / npm run e2e 全绿。
+
+【背景】
+老板 2026-12-08 拍板 P5/P6（docs/短视频版-20261208拍板变更说明.md）：
+- 不再「先 480p 小样、再升 720p」。每段直接生成 720p 可用素材；界面仍按段展示、可以单段重做；满意后直接拼接合成，不再升清。
+- 计费：每段提交前照旧逐笔检查余额（S.precheck）；重做按 720p 真实消耗 ×2 扣；自动重做同样扣，并标「自动重做」。
+- P6：Seedance 没有「按 20 秒起收」；分段 4～5 秒不变；把接口返回的 usage 存下来，联调时用 completion_tokens 校准（只记录，不改扣费）。
+- Seedance 官方的 Draft 样片模式 v1 不用。
+详细设计见 docs/短视频版-20261208拍板-Claude审阅与落地方案.md 的 §1（P5/P6 行）、§2.2 F3/F4、§3.1 M4/M5/M10、§4「Phase 2」表格、§6.4（Phase 2 只做前两处改动）。先读这些。
+
+【先读这些文件】
+server/src/config.js、server/src/pipeline/render.js（全文）、server/src/pipeline/compose.js、server/src/pipeline/flow.js、server/src/pipeline/make.js、server/src/routes/works.js（workStatus/segmentStatus/revise）、server/src/customer-text.js、server/src/providers/video/{seedance,kling,mock}.js、server/src/prompts/index.js（segmentContract/qc/textContract 的 title 和 customerLabel）、web/src/pages/Work.jsx（Making / Done）、scripts/e2e-mock.mjs（第 ③～⑤ 段）、server/test/pipeline.test.js（第 87 行附近）、server/test/ui-wording.test.js。
+
+【要做的事】
+1. config.js
+   - video.segmentResolution = env('SEGMENT_RESOLUTION', env('FINAL_RESOLUTION', env('SEEDANCE_RESOLUTION', '720p')))；video.finalResolution 保留，并且等于 segmentResolution（给 estimateYuan 的默认参数用）。
+   - 删除 previewResolution；loadConfig 里如果 process.env.PREVIEW_RESOLUTION 有值，就 console.warn 一次「PREVIEW_RESOLUTION 已废弃：每段直接按 SEGMENT_RESOLUTION 生成」（不打印别的环境变量）。
+   - configSummary.video 改成 `${providers}（每段直出 ${segmentResolution}）…`。
+   - trustMode 注释改为「每段都好了直接合成成片」。priceBySize 保留。
+   - .env.example：删掉 PREVIEW_RESOLUTION，加上 SEGMENT_RESOLUTION（注释：每段直出清晰度，默认 720p）。
+2. render.js
+   - 文件头注释改写：每段直出成片画面（720p）→ 客户逐段看、可以单段重做 → 合成成片（拼接 + 配音 + 字幕 + 导出），不再有小样和升清。计费说明保留。
+   - renderSegmentHandler：
+     · 开头：if (ctx.payload.quality === 'final') return { skipped: true, reason: '旧的高清任务，已不再需要' }（兼容老队列）。
+     · resolution = S.cfg.video.segmentResolution；DB 里的 quality 一律写 'preview'（不迁移）；删掉 source / final 的种子 / N=1 / maxRounds=1 这些 final 分支；N 和 maxRounds 照原来 preview 的取法。
+     · 给客户看的 label：`第 ${n} 段`，自动重做 `第 ${n} 段（自动重做）`；进度文字「第 n 段生成中，约 4~6 分钟」「第 n 段生成好了，正在自动检查」（「自动检查」会被 scrub 处理成「检查」，可以保留）。日志里不出现「小样」「高清」。
+     · 轮询成功时：setCand 的 request 合并 { ...request, usage: r.usage || null }（先读出当前的 request JSON 再合并）。不改扣费。
+     · 「人工挑选后恢复」(payload.picked) 分支保留，但 postprocess 不再传 quality。
+   - postprocessCandidate(S, ctx, p, seg, cand, dir)：去掉 quality 参数；对口型 label `第 ${n} 段对口型`；**一律**生成带本段配音的试看文件 preview_key（原来只在 preview 时生成）。所有调用方一起改（segmentPostHandler 也要改）。
+   - renderHandler：进度「正在做第 i/n 段」；结束通知：全好了 →「每段都做好了，可以合成成片了」/「不满意哪一段，在下面说一句就只重做那一段。」；没全好 →「i/n 段好了」/「有的段没做出来，在下面说一句可以单独重做。」；contracts 那一步 S.llm 的 label '分段制作'；precheck 日志「开始做 n 段」。
+   - finalizeHandler 改成「合成成片」：
+     ① UPDATE approved=1（保留）；所有段都必须 status='preview_ready' 并且有 chosen_candidate_id，否则 NonRetryableError「第 X、Y 段还没做好」。
+     ② step('precheck')：state='finalizing'。
+     ③ 需要的话先补配音（child voice，幂等键 `${ctx.job.id}:voice`，没好就 yield）。
+     ④ 逐段：sc = latestScript；vh = segVoiceHash(sc, seg)；cand = chosen 候选；如果 cand.voice_hash !== vh → enqueueChild segment_post（payload { projectId, segmentId, candidateId }，幂等键 `${ctx.job.id}:post:${seg.id}:${vh}`），没好就 yield「按最新配音对嘴型」。
+     ⑤ UPDATE segments SET final_candidate_id=chosen_candidate_id, final_status='done'（兼容字段）。
+     ⑥ child compose（同现在）；成功 → state='done'。
+     **finalize 里不能再出现任何 render_segment 子任务。**
+3. compose.js：取 clip 用 `const cid = s.final_candidate_id || s.chosen_candidate_id`；missing 的判断改用 cid；报错「第 X 段还没做好」；完成通知标题 `成片 v${version} 已就绪`；voice 完成通知正文改为「不满意可以换个声音或改句子重配。接着会一段一段做视频。」
+4. flow.js：注释里的「分段小样」「一键高清成片」改掉；rerenderSegment 的 payload quality 保持 'preview'。
+5. make.js：「正在做小样」→「正在一段一段做」；「做小样」→「一段段做」；「小样都好了」→「每段都好了」；信任模式注释改为「每段都好了直接合成成片」。
+6. customer-text.js 的 CUSTOMER_JOB_LABELS：render '分段制作'，render_segment '做一段'，finalize '合成成片'。
+7. works.js：workStatus 'finalizing' →「正在合成成片」；「小样都好了 · 可以出成片」→「每段都好了 · 可以合成成片」；segmentStatus 的注释把「小样」改成「段」。
+8. providers/video/mock.js：去掉 480p 时标签加「· 小样」和 height 480 的分支。kling.js 不用改。
+9. prompts/index.js（只改这些，Phase 3 才动别的）：
+   - segmentContract.title → '逐段替换要求 + 视频编辑指令（每段直接出成片画面）'；customerLabel → '分段制作'；source 末尾追加「；2026-12-08 拍板 P5：去掉小样→高清两跑」。
+   - segmentContract.system 里的原句「同一份指令会先用于低清小样、再用于高清成片（同一方法只换清晰度），所以要写完整、写确定，不要留给模型自由发挥。」换成：
+     「每一段会直接生成成片用的画面（不再有低清小样，也不会再升一次清晰度），客户满意后直接拼接成片，所以要写完整、写确定，不要留给模型自由发挥。」
+   - segmentContract 第 5 条换成：「5. 只替换，不凭空创造：不加原片没有的人、物、文字、LOGO；原片里的花字字幕一律去掉（成片的字幕和花字后期按全片统一样式另加）。」
+   - qc.customerLabel、textContract.customerLabel → '分段制作'。
+   - 跑 node scripts/gen-prompts-doc.mjs。
+10. web/src/pages/Work.jsx（以及 web/src 里其他地方，全局 grep「小样」「高清」）：
+    - Block 标题 `分段（已好 ${ready}/${segs.length || '-'}）`；删掉「这是示意小样，成片会更清晰。」；「文案和配音好了就开始做小样。」→「文案和配音好了就开始一段一段做。」
+    - 按钮「出高清成片」→「合成成片」；「正在出高清成片」→「正在合成成片」；文件头注释同步。
+    - 「高清」只在明确表示清晰度时可以保留；客户界面一个「小样」都不能留。
+11. server/test/ui-wording.test.js：BANNED 末尾加 '小样'。
+12. 测试：
+    - pipeline.test.js 第 87 行附近改为断言 /每一段会直接生成成片用的画面/。
+    - 新增单测：config 的 segmentResolution 默认 720p、设了 FINAL_RESOLUTION 时跟着它（用 loadConfig + 临时 env，测完还原；设 LJ_SKIP_DOTENV=1）。
+    - scripts/e2e-mock.mjs：
+      · 第 ③ 段之后的文字「小样」改成「分段」（日志可以用「分段 n/m」）。
+      · 第 ⑤ 段重写：先 PATCH 一句文案（用现有的 /script/lines/:i 接口，选一个有人脸有口播的段所覆盖的句子）并等配音更新；再 POST /finalize，等 state==='done'。断言：
+        a) SELECT request FROM candidates WHERE project_id=? 的每一行 JSON.resolution === '720p'；
+        b) SELECT COUNT(*) FROM candidates WHERE quality='final' AND project_id=? 等于 0；
+        c) finalize 任务的子任务里没有 render_segment（jobs.parent_id = finalize 任务的 id）；
+        d) 每段 chosen 候选的 voice_hash 等于最新配音的段指纹（可以直接 import segVoiceHash + latestScript 来算）；
+        e) /api/me/credits 明细里没有任何 reason 包含「小样」或「高清」；
+        f) 成片有 AIGC 元数据、有音轨（原有断言保留）。
+        日志：「每段直出 720p ✓，合成不重跑生成 ✓，改文案后嘴型已对齐 ✓」。
+      · 「服务端重启后恢复」那段里的「小样」字样同步改。
+    - billing.test.js 里测试用的 label 字符串可以不改（不是客户界面），想改成「第 1 段」也行。
+
+【验收】
+- npm test 全绿；npm run e2e 全绿，并且日志里有上面那句。
+- grep -rn "previewResolution\|PREVIEW_RESOLUTION" server/src → 只剩 config.js 里那条废弃警告。
+- grep -rn "小样" web/src server/src → 只允许出现在注释、Admin.jsx、测试文件里（客户可见字符串一个都没有；ui-wording 测试会拦）。
+- docs/PROMPTS.md 已重新生成。
+
+【硬约束（违反任何一条都要停下来汇报）】
+- 只改本仓库 ~/WorkBuddy/短视频引擎 里的文件；不改仓库外的任何文件。
+- 不 push；不改 git remote；不 force 操作。
+- 不读 .env、server/.env、任何密钥文件、.claude-run；不打印环境变量。
+- 不调用任何真实或付费接口：只用 PROVIDER_MODE=mock（npm test / npm run e2e 本身就是 mock + 临时数据目录 + 临时端口）。
+- 不登录抖音；不启动 Electron 客户端；不 sudo；不 kill 任何进程。
+- 不碰真实数据目录 .data；不占用 8787/8789/8790/5173 端口。
+- 不删除用户数据；不删除 docs/ 下已有文件。
+- 不做 Phase 3～5 的事（风格锚、花字排版、抽帧、分轨都不动；segmentContract 只改上面写的那几处）。
+- 积分规则不能变：每笔提交前 precheck；上游失败全额退；自动重做的 label 带「（自动重做）」。
+
+【提交约定】
+- 只 git add 本 phase 改动的文件；不要 add docs/_*、docs-for-guide.tgz、docs/理想成品流程图*、以及别的未跟踪文件。
+- 一个提交：「R9-2 每段直出 720p（去掉 480p 小样与升清）；合成成片前对齐最新配音的嘴型；记录生成用量；客户界面去掉「小样」」
+- 不 push。
+
+【完成汇报（中文，简短）】
+改动文件清单（一行一个）；e2e 关键日志；有没有偏离方案以及原因；commit hash。

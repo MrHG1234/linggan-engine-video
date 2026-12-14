@@ -1,0 +1,203 @@
+// 配置：只从环境变量读取（启动时加载项目根目录或 server/ 下的 .env，若存在）。绝不在日志中打印密钥。
+import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const ROOT = resolve(__dirname, '..', '..');
+
+/** 解析 .env 的一行 → [键, 值]；注释行 / 空行返回 null */
+export function parseDotEnvLine(line) {
+  const m = String(line).match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+  if (!m || String(line).trim().startsWith('#')) return null;
+  // 「KEY=      # 说明」这种只有注释的行按空值处理（以前会把「# 说明」当成值，比如 FFMPEG_PATH 变成一串注释，服务端 ffmpeg 全部起不来）
+  let v = m[2].startsWith('#') ? '' : m[2].replace(/\s+#.*$/, '');
+  if (/^(['"]).*\1$/.test(v)) v = v.slice(1, -1);
+  return [m[1], v];
+}
+
+function loadDotEnv(file) {
+  if (!existsSync(file)) return;
+  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const kv = parseDotEnvLine(line);
+    if (kv && process.env[kv[0]] === undefined) process.env[kv[0]] = kv[1];
+  }
+}
+if (!process.env.LJ_SKIP_DOTENV) { loadDotEnv(resolve(ROOT, '.env')); loadDotEnv(resolve(ROOT, 'server', '.env')); }
+
+const env = (k, d = '') => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
+const bool = (k, d = false) => { const v = env(k, ''); return v === '' ? d : ['1', 'true', 'yes', 'on'].includes(v.toLowerCase()); };
+const int = (k, d) => { const n = parseInt(env(k, ''), 10); return Number.isFinite(n) ? n : d; };
+const float = (k, d) => { const n = parseFloat(env(k, '')); return Number.isFinite(n) ? n : d; };
+
+function benchmarkProvider(mock) {
+  const explicit = env('BENCHMARK_PROVIDER', '').toLowerCase();
+  const hasKey = !!env('REDFOX_API_KEY');
+  if (explicit === 'client') return 'client';
+  if (explicit === 'redfox') return hasKey ? 'redfox' : 'client';
+  return !mock && hasKey ? 'redfox' : 'client';
+}
+
+/** 抖音找对标是否还要求客户在电脑客户端里扫码登录抖音（红狐通道开着就不用） */
+export const douyinLoginRequired = (cfg) => cfg?.benchmark?.provider !== 'redfox';
+
+export function loadConfig(overrides = {}) {
+  const mode = env('PROVIDER_MODE', 'mock');
+  const mock = mode === 'mock';
+  const pick = (k, real) => (mock ? 'mock' : env(k, real));
+  const dataDir = resolve(ROOT, env('DATA_DIR', './.data'));
+  // 每段直出清晰度：SEGMENT_RESOLUTION > FINAL_RESOLUTION > SEEDANCE_RESOLUTION > 720p
+  const segmentResolution = env('SEGMENT_RESOLUTION', env('FINAL_RESOLUTION', env('SEEDANCE_RESOLUTION', '720p')));
+  const cfg = {
+    port: int('PORT', 8790),
+    host: env('HOST', '0.0.0.0'),
+    publicUrl: env('PUBLIC_URL', `http://127.0.0.1:${int('PORT', 8790)}`),
+    dataDir,
+    appSecret: env('APP_SECRET', ''),
+    providerMode: mode,
+    embeddedMockClient: bool('EMBEDDED_MOCK_CLIENT', mock),
+    workerConcurrency: int('WORKER_CONCURRENCY', 4),
+    role: env('ROLE', 'all'), // all | api | worker
+    adminEmails: env('ADMIN_EMAILS', 'admin@example.com').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+    // 余额 ×10 迁移（W-6）默认关：只有显式打开 MIGRATE_CREDIT_X10=1 才跑，保护真实数据
+    migrateCreditX10: bool('MIGRATE_CREDIT_X10', false),
+    // 客户不能自己注册（账号由专属顾问开通）；mock / e2e 里默认开着，测试照旧能注册
+    allowSelfRegister: bool('ALLOW_SELF_REGISTER', mock),
+    signupBonus: int('SIGNUP_BONUS_CREDITS', mock ? 200000 : 2000),
+    creditPerYuan: float('BILLING_CREDIT_PER_YUAN', 100),
+    billing: {
+      creditPerYuan: float('BILLING_CREDIT_PER_YUAN', 100),  // 2026-12-09 拍板：1 元 = 100 积分（扣费同口径）
+      markup: float('BILLING_MARKUP', 2),                     // 按真实成本 × 2 扣积分（毛利 50%），以后可调低
+      maxCreditsPerVideo: int('BILLING_MAX_CREDITS_PER_VIDEO', 0), // 单条上限（0=关闭；补充说明 2：不报价、不冻结，只逐笔查余额）
+    },
+    // 充值（不接在线支付）：档位金额、起充金额、默认顾问
+    recharge: {
+      tiersYuan: env('RECHARGE_TIERS_YUAN', '3800,6800,9800').split(',').map((x) => Number(String(x).trim())).filter((n) => Number.isFinite(n) && n > 0),
+      minYuan: int('RECHARGE_MIN_YUAN', 100),
+      advisor: { name: env('ADVISOR_NAME', '专属顾问'), qr: env('ADVISOR_QR', ''), phone: env('ADVISOR_PHONE', '') },
+    },
+    ffmpegPath: env('FFMPEG_PATH', ''),
+    ffprobePath: env('FFPROBE_PATH', ''),
+    fontFile: env('SUBTITLE_FONT_FILE', ''),
+    findMode: env('FIND_MODE', 'loop'),
+    // 抖音找对标 / 无水印下载走哪条通道：redfox = 服务端直连红狐数据（客户不用扫码登录抖音）；client = 客户电脑上的抖音浏览器
+    // 真实模式：配了 REDFOX_API_KEY 且没显式写 client 就默认 redfox；mock 模式只有显式写 redfox 才走红狐（测试不花钱、不联网）
+    benchmark: { provider: benchmarkProvider(mock) },
+    redfox: {
+      apiKey: env('REDFOX_API_KEY'),
+      baseUrl: env('REDFOX_BASE_URL', 'https://redfox.hk'),
+      searchPool: env('REDFOX_SEARCH_POOL', 'quality') === 'broad' ? 'broad' : 'quality',
+    },
+    trustMode: bool('TRUST_MODE', false),          // 信任模式（后台预留，界面不上）：每段都好了直接合成成片
+    retentionDays: int('WORK_RETENTION_DAYS', 15), // 作品在服务器保存天数
+    remindBeforeDays: int('WORK_REMIND_BEFORE_DAYS', 3),
+    llm: {
+      provider: pick('LLM_PROVIDER', 'qwen'),
+      apiKey: env('DASHSCOPE_API_KEY'),
+      baseUrl: env('DASHSCOPE_BASE_URL', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+      models: {
+        keyword: env('LLM_KEYWORD_MODEL', 'qwen-plus'), find: env('LLM_FIND_MODEL', 'qwen-plus'), review: env('LLM_REVIEW_MODEL', 'qwen-plus'),
+        analysis: env('LLM_ANALYSIS_MODEL', 'qwen-plus'), script: env('LLM_SCRIPT_MODEL', 'qwen-plus'),
+      },
+      stallTimeoutMs: int('LLM_STALL_TIMEOUT_MS', 300000),
+    },
+    vision: {
+      provider: pick('VISION_PROVIDER', 'qwen-vl'),
+      model: env('VISION_MODEL', 'qwen3.7-plus'), qcModel: env('VISION_QC_MODEL', 'qwen3.7-plus'),
+      doubaoModel: env('DOUBAO_VISION_MODEL', 'doubao-1-5-vision-pro-32k-250115'),
+      faceDetector: mock ? 'mock' : env('FACE_DETECTOR', 'vision'),
+      // 送给 AI 看的帧数（客户电脑照旧抽 3 张，这里只决定送几张给 AI 看）：auto | 3 | 2 | 1，其他值当 auto
+      shotFrames: ['3', '2', '1'].includes(env('SHOT_VISION_FRAMES', 'auto')) ? env('SHOT_VISION_FRAMES', 'auto') : 'auto',
+      // 全片风格锚抽几帧看（3~10）
+      styleFrames: Math.max(3, Math.min(10, int('STYLE_ANCHOR_FRAMES', 6))),
+    },
+    // 火山 AI MediaKit（对口型 + 音乐分轨共用一个 Key）
+    mediakit: { apiKey: env('MEDIAKIT_API_KEY'), baseUrl: env('MEDIAKIT_BASE_URL', 'https://mediakit.cn-beijing.volces.com') },
+    ark: { apiKey: env('ARK_API_KEY'), baseUrl: env('ARK_BASE_URL', 'https://ark.cn-beijing.volces.com/api/v3') },
+    video: {
+      providers: mock ? ['mock'] : env('VIDEO_PROVIDERS', 'seedance').split(',').map((s) => s.trim()).filter(Boolean),
+      seedanceModel: env('SEEDANCE_MODEL', 'doubao-seedance-2-5-260628'),
+      resolution: env('SEEDANCE_RESOLUTION', '720p'),
+      seedancePrice: float('SEEDANCE_PRICE_PER_SEC_YUAN', 1.83),
+      // 各清晰度单价（元/秒，含参考视频计价，按方舟价目估算，真实联调后按账单校准）
+      priceBySize: { '480p': float('SEEDANCE_PRICE_480P', 0.9), '720p': float('SEEDANCE_PRICE_720P', float('SEEDANCE_PRICE_PER_SEC_YUAN', 1.83)), '1080p': float('SEEDANCE_PRICE_1080P', 4.1) },
+      // 每段直出成片画面的清晰度（不再有低清小样 → 升高清两跑）；finalResolution 是它的别名，给 estimateYuan 的默认参数用
+      segmentResolution,
+      finalResolution: segmentResolution,
+      klingEnabled: bool('KLING_ENABLED', false),
+      kling: { accessKey: env('KLING_ACCESS_KEY'), secretKey: env('KLING_SECRET_KEY'), baseUrl: env('KLING_BASE_URL', 'https://api-beijing.klingai.com'), price: float('KLING_PRICE_PER_SEC_YUAN', 0.6) },
+      candidates: int('PREVIEW_CANDIDATES', int('CANDIDATES_PER_SEGMENT', 1)), // 每段出几版候选（不满意单段重做）
+      relay: bool('RELAY', true),
+      mockLatencyMs: int('MOCK_VIDEO_LATENCY_MS', 1500),
+      mockFailFirst: bool('MOCK_VIDEO_FAIL_FIRST', false),
+    },
+    image: { provider: pick('IMAGE_PROVIDER', 'seedream'), model: env('SEEDREAM_MODEL', 'doubao-seedream-5-0-pro-260628') },
+    volc: { ak: env('VOLC_ACCESS_KEY_ID'), sk: env('VOLC_SECRET_ACCESS_KEY'), region: env('VOLC_REGION', 'cn-beijing') },
+    portrait: { provider: pick('PORTRAIT_PROVIDER', 'volc'), libraryEnabled: mock ? true : bool('VOLC_PORTRAIT_LIBRARY_ENABLED', true) },
+    storage: {
+      provider: env('STORAGE_PROVIDER', 'local'),
+      bucket: env('TOS_BUCKET'), endpoint: env('TOS_ENDPOINT', 'tos-cn-beijing.volces.com'), region: env('TOS_REGION', 'cn-beijing'),
+      expires: int('STORAGE_PRESIGN_EXPIRES', 7200),
+    },
+    asr: { provider: pick('ASR_PROVIDER', 'paraformer'), paraformerModel: env('PARAFORMER_MODEL', 'paraformer-v2'), volcAppId: env('VOLC_SPEECH_APPID'), volcToken: env('VOLC_SPEECH_TOKEN') },
+    tts: {
+      provider: pick('TTS_PROVIDER', 'volc'), volcCluster: env('VOLC_TTS_CLUSTER', 'volcano_tts'), volcVoice: env('VOLC_TTS_VOICE', 'zh_female_vv_uranus_bigtts'),
+      volcResourceId: env('VOLC_TTS_RESOURCE_ID', 'seed-tts-2.0'), // 豆包语音合成 2.0
+      aliyunModel: env('ALIYUN_TTS_MODEL', 'qwen3-tts-flash'), aliyunVoice: env('ALIYUN_TTS_VOICE', 'Cherry'),
+      clonePriceYuan: float('VOICE_CLONE_PRICE_YUAN', 5),  // 声音复刻一次性费用（估算，联调后按账单校准）
+      cloneSpeakerIds: env('VOLC_TTS_SPEAKER_IDS', '').split(',').map((x) => x.trim()).filter(Boolean), // 火山控制台预先申请的音色 ID 池
+    },
+    // 对口型 v1 必备、默认开启：mock 模式用直通模拟；真实模式默认火山 AI MediaKit（共用 MEDIAKIT_API_KEY）。设 none 可关闭。
+    lipsync: { provider: mock ? (env('LIPSYNC_PROVIDER', 'mock') === 'none' ? 'none' : 'mock') : env('LIPSYNC_PROVIDER', 'volc-mediakit'), pricePerSec: float('LIPSYNC_PRICE_PER_SEC_YUAN', 0.0167) }, // 1 元/分钟
+    moderation: { provider: mock ? 'local' : env('MODERATION_PROVIDER', 'local') },
+    // 形象预览（老板 2026-12-08 拍板：默认关）：确认短页没有原片画面、制作页没有展示位，它也不是视频生成的输入
+    lookbook: { enabled: bool('LOOKBOOK_ENABLED', false) },
+    // 字幕与花字两条渲染路径：overlay（默认）= 模型出干净画面（参考帧先擦字）+ 代码叠字；model = 视频模型按提示词直接在画面里写字
+    textRenderMode: env('TEXT_RENDER_MODE', 'overlay') === 'model' ? 'model' : 'overlay',
+    // 原片音乐分轨（2026-12-08 拍板 P3）：真实环境默认火山 AI MediaKit（volc-mediakit，没配 MEDIAKIT_API_KEY 就视为未启用）；ark-audio 留作备份，成片用节奏相近的音乐
+    audioSep: {
+      provider: mock ? env('AUDIO_SEPARATION_PROVIDER', 'mock') : env('AUDIO_SEPARATION_PROVIDER', 'volc-mediakit'),
+      endpoint: env('AUDIO_SEPARATION_ENDPOINT'),
+      token: env('AUDIO_SEPARATION_TOKEN'),
+      model: env('AUDIO_SEPARATION_MODEL', 'doubao-seed-audio-1-5-261128'),
+      pricePerMin: float('AUDIO_SEPARATION_PRICE_PER_MIN_YUAN', 0.07), // volc-mediakit 0.07 元/分钟
+    },
+    qc: { passScore: float('QC_PASS_SCORE', 0.75), maxRerender: int('QC_MAX_RERENDER', 0) }, // 12-14 老板拍板：默认不自动重做（每段只生成 1 版直接给客户看，要不要再抽一次由客户点「重做这段」）；设 ≥1 才会检查不达标时自动再做
+    // 分段：每段 ≤12 秒（如 0–5 秒、5–12 秒…），逐段返回给客户检查；不满意的段单独重做
+    // 每段 3~5 秒（补充说明 2）：上限 5 秒；下限 4 秒（视频编辑引擎要求 ≥4 秒）
+    segment: { maxSec: float('SEGMENT_MAX_SEC', 5), minSec: float('SEGMENT_MIN_SEC', 4) },
+    // D-c：隐式 AI 元数据照写；画面角标永远不叠（visibleLabel 保留常量只为兼容读配置的地方）
+    aigc: { producer: env('AIGC_PRODUCER_ID', 'lingjing-video'), visibleLabel: false },
+    ...overrides,
+  };
+  mkdirSync(cfg.dataDir, { recursive: true });
+  // 老配置项已废弃：配了也只提示一句，不打印任何环境变量的值
+  if (process.env.PREVIEW_RESOLUTION) console.warn('PREVIEW_RESOLUTION 已废弃：每段直接按 SEGMENT_RESOLUTION 生成');
+  if (!cfg.appSecret) {
+    // 没配 APP_SECRET 时生成一个并持久化在数据目录（仅开发便利；生产必须显式配置）
+    const f = resolve(cfg.dataDir, '.app-secret');
+    if (existsSync(f)) cfg.appSecret = readFileSync(f, 'utf8').trim();
+    else { cfg.appSecret = randomBytes(32).toString('hex'); import('node:fs').then((fs) => fs.writeFileSync(f, cfg.appSecret, { mode: 0o600 })); }
+  }
+  return cfg;
+}
+
+/** 给后台展示用：只显示是否配置，不显示值 */
+export function configSummary(cfg) {
+  const has = (v) => (v ? '已配置' : '未配置');
+  return {
+    providerMode: cfg.providerMode,
+    llm: `${cfg.llm.provider}（DASHSCOPE_API_KEY ${has(cfg.llm.apiKey)}）`,
+    vision: cfg.vision.provider,
+    billing: `1 元 = ${cfg.billing.creditPerYuan} 积分 × ${cfg.billing.markup}；单条上限 ${cfg.billing.maxCreditsPerVideo || '关闭'}；每笔向上取整`,
+    video: `${cfg.video.providers.join(' → ')}（每段直出 ${cfg.video.segmentResolution}）（ARK_API_KEY ${has(cfg.ark.apiKey)}；Kling ${cfg.video.klingEnabled ? '开' : '关'}）`,
+    image: cfg.image.provider, asr: cfg.asr.provider, tts: cfg.tts.provider, lipsync: `${cfg.lipsync.provider}${cfg.lipsync.provider === 'volc-mediakit' ? `（MEDIAKIT_API_KEY ${has(cfg.mediakit?.apiKey)}）` : ''}`,
+    portrait: `${cfg.portrait.provider}（人像库权益 ${cfg.portrait.libraryEnabled ? '开' : '关'}）`,
+    // 只显示有没有配，绝不输出地址/令牌的值
+    audioSep: `${cfg.audioSep.provider}（${cfg.audioSep.provider === 'volc-mediakit' ? `MEDIAKIT_API_KEY ${has(cfg.mediakit?.apiKey)}${cfg.mediakit?.apiKey ? '' : ' → 成片用节奏相近的音乐'}` : cfg.audioSep.provider === 'mock' || cfg.audioSep.endpoint ? '已配置' : '未配置 → 成片用节奏相近的音乐'}）`,
+    storage: `${cfg.storage.provider}${cfg.storage.provider === 'tos' ? `（bucket ${cfg.storage.bucket || '未配置'}）` : ''}`,
+    embeddedMockClient: cfg.embeddedMockClient,
+    benchmark: cfg.benchmark?.provider === 'redfox' ? `redfox 红狐数据（${cfg.redfox?.searchPool === 'broad' ? '广域库' : '优质库'}；REDFOX_API_KEY ${has(cfg.redfox?.apiKey)}）` : 'client（客户电脑上的抖音）',
+  };
+}

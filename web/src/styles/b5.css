@@ -1,0 +1,38 @@
+/* B5：22 成片页 / 23 我的作品 / 24 多任务小卡 */
+
+/* —— 22 成片页 —— */
+.done3 { display: flex; flex-direction: column; gap: 16px; padding: 8px 10px 24px 4px; }
+.done3-head { display: flex; align-items: flex-end; gap: 12px; }
+.done3-body { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 22px; align-items: start; }
+@media (max-width: 1080px) { .done3-body { grid-template-columns: 1fr; } }
+.twin { display: flex; gap: 18px; }
+.twin-col { min-width: 0; }
+.twin-vf { width: 286px; border-radius: 14px; background: #000; }
+.twin-vf.on { box-shadow: 0 0 0 2px rgba(124, 108, 255, .6), 0 24px 60px -20px rgba(124, 108, 255, .6); }
+.twin-vf video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.done3-r { display: flex; flex-direction: column; gap: 12px; }
+.done3-changed { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 8px; font-size: 12px; color: var(--text-2); }
+.done3-changed span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.kdot { width: 6px; height: 6px; border-radius: 50%; background: var(--lav); flex: none; display: inline-block; }
+
+/* —— 23 我的作品 —— */
+.works3 { display: flex; flex-direction: column; gap: 16px; padding: 8px 10px 24px 4px; }
+.works3-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 1100px) { .works3-grid { grid-template-columns: 1fr; } }
+.wrow { display: flex; gap: 14px; padding: 12px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); min-width: 0; }
+.wrow-vf { width: 96px; aspect-ratio: 9 / 16; align-self: flex-start; border-radius: 10px; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; color: var(--text-3); background: #17171f; }
+.wrow-b { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.wrow-t { font-size: 14.5px; font-weight: 600; }
+.wrow-s { font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
+.wrow-s.run { color: var(--lav); }
+.wrow-s.ok { color: var(--green); }
+.wrow-s.gold { color: var(--gold); }
+.wrow-s.wait { color: var(--text-3); }
+
+/* —— 24 胶囊小卡 —— */
+.caps { position: relative; }
+.cap.open { box-shadow: 0 0 0 2px rgba(196, 189, 255, .55); }
+.cap-pop { position: absolute; left: 0; top: 42px; z-index: 40; width: 260px; padding: 6px; border-radius: 14px; background: #1b1b25; border: 1px solid var(--border-strong); box-shadow: 0 24px 50px rgba(0, 0, 0, .6); }
+.cap-pop-h { display: flex; gap: 8px; align-items: center; padding: 8px 10px 10px; border-bottom: 1px solid var(--gline); margin-bottom: 5px; font-size: 13px; }
+.cap-pop-i { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 9px; background: none; color: #e4e4ec; font-size: 13.5px; cursor: pointer; text-align: left; }
+.cap-pop-i:hover { background: rgba(255, 255, 255, .07); }

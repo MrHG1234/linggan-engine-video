@@ -1,0 +1,76 @@
+{
+  "status_code": 0,
+  "has_more": 1,
+  "cursor": 10,
+  "data": [
+    {
+      "type": 1,
+      "aweme_info": {
+        "aweme_id": "7300000000000000001",
+        "aweme_type": 0,
+        "desc": "和田玉手镯怎么挑？三秒看懂 #和田玉 #好物分享",
+        "create_time": 1760000123,
+        "author": { "uid": "1001", "sec_uid": "MS4wLjABAAAAsynthA", "nickname": "玉见美好", "avatar_thumb": { "url_list": ["https://example.invalid/avatar/a1.jpeg", "https://example.invalid/avatar/a1b.jpeg"] }, "follower_count": 52300 },
+        "statistics": { "digg_count": 12800, "comment_count": 431, "share_count": 220, "collect_count": "960", "play_count": 0 },
+        "video": {
+          "duration": 23456,
+          "play_addr": { "url_list": ["https://example.invalid/play/low.mp4"], "width": 1080, "height": 1920 },
+          "bit_rate": [
+            { "bit_rate": 800000, "play_addr": { "url_list": ["https://example.invalid/play/800k.mp4"] } },
+            { "bit_rate": 2400000, "play_addr": { "url_list": ["https://example.invalid/play/2400k.mp4"] } },
+            { "bit_rate": 1500000, "play_addr": { "url_list": ["https://example.invalid/play/1500k.mp4"] } }
+          ],
+          "cover": { "url_list": ["https://example.invalid/cover/c1.jpeg"] },
+          "origin_cover": { "url_list": ["https://example.invalid/cover/c1-origin.jpeg"] }
+        },
+        "music": { "title": "@玉见美好创作的原声", "owner_nickname": "玉见美好", "is_original_sound": true },
+        "text_extra": [{ "hashtag_name": "和田玉" }, { "hashtag_name": "好物分享" }, { "user_id": "x" }]
+      }
+    },
+    {
+      "type": 1,
+      "aweme_info": {
+        "aweme_id": "7300000000000000002",
+        "aweme_type": 68,
+        "desc": "图文：手镯搭配合集 #穿搭",
+        "create_time": 1760000456,
+        "author": { "uid": "1002", "nickname": "小鹿爱分享" },
+        "statistics": { "digg_count": 300, "comment_count": 5, "share_count": 1, "collect_count": 2 },
+        "images": [{ "url_list": ["https://example.invalid/img/1.jpeg"] }],
+        "video": { "duration": 0, "cover": { "url_list": ["https://example.invalid/cover/c2.jpeg"] } }
+      }
+    },
+    {
+      "type": 1,
+      "aweme_info": {
+        "aweme_id": "7300000000000000003",
+        "aweme_type": 150,
+        "desc": "#只有标签",
+        "author": { "uid": "1003", "nickname": "每天一件好物" },
+        "statistics": {}
+      }
+    },
+    {
+      "type": 1,
+      "aweme_info": {
+        "aweme_id": "7300000000000000004",
+        "aweme_type": 0,
+        "desc": "",
+        "duration": 9000,
+        "author": { "uid": "1004", "nickname": "老周说珠宝" },
+        "statistics": { "digg_count": 45, "comment_count": null, "share_count": "", "play_count": 1234 },
+        "video": { "play_addr": { "url_list": ["https://example.invalid/play/v4.mp4"] }, "width": 720, "height": 1280, "dynamic_cover": { "url_list": ["https://example.invalid/cover/c4-dyn.webp"] } }
+      }
+    },
+    {
+      "type": 2,
+      "aweme_mix_info": {
+        "mix_items": [
+          { "aweme_id": "7300000000000000005", "aweme_type": 0, "desc": "合集第一集", "author": { "uid": "1005", "nickname": "合集作者" }, "video": { "duration": 15000 } },
+          { "aweme_id": "7300000000000000006", "aweme_type": 0, "desc": "合集第二集", "author": { "uid": "1005", "nickname": "合集作者" }, "images": [{ "url_list": ["https://example.invalid/img/6.jpeg"] }] }
+        ]
+      }
+    },
+    { "type": 999, "card_info": { "title": "广告卡片，没有 aweme" } }
+  ]
+}

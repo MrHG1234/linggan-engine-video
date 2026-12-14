@@ -1,0 +1,23 @@
+attempt 1 20:27:37
+  429, sleep 180
+attempt 2 20:30:45
+  429, sleep 180
+attempt 3 20:33:57
+  429, sleep 180
+attempt 4 20:37:10
+  429, sleep 180
+attempt 5 20:40:18
+  429, sleep 180
+attempt 6 20:43:38
+  429, sleep 180
+attempt 7 20:46:50
+  429, sleep 180
+attempt 8 20:50:10
+  429, sleep 180
+attempt 9 20:53:29
+  429, sleep 180
+attempt 10 20:56:40
+  429, sleep 180
+attempt 11 20:59:50
+  finished/other (see stdout)
+retry loop ended 21:17:56

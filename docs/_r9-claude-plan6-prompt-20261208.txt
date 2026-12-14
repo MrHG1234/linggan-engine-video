@@ -1,0 +1,66 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 工作。当前分支 main，HEAD 应为 `46f74bc`（R9-5b），R9 提交均未推送。
+
+【本轮唯一任务】
+根据 `docs/短视频版-20261208-R9执行复查-Claude.md`（你刚写完的复查报告）出一份 **R9-6 修补方案**，并附一份 **可直接贴给 WorkBuddy 执行的提示词**。
+本轮**只写方案与提示词**，不改业务代码、不改测试、不 commit、不 push。可以新建本轮交付文件。
+
+【老板意图】
+- 复查结论是「带条件的是」：先开一小轮 R9-6 修高风险，再实机联调。
+- 老板不要再确认：你写完后，Musk老马会把提示词直接交给 WorkBuddy「在 Mac 仓库开发代码」对话执行。所以提示词必须自包含、可直接开干。
+- 修法优先采用复查报告 §E / §F 里已经写明的建议，除非你核实后发现更好且更小的修法（要在方案里写清为什么）。
+
+【范围默认（写入方案，标成「方案默认」）】
+必修：H1、H2、H3、M-1、M-3。
+一并处理：M-2 **先改流程图 / 文档对齐代码**（代码目前没有 20 积分门槛，只有逐笔 beforeSpend；本轮不新增门槛代码。备选「补代码」可写在方案里但默认关闭，提示词按「改图对齐代码」写死）。
+M-4：方案里写清实机对比步骤；代码默认保持 `auto`，可选一行 env 说明「要稳可先设 3」，本轮不强制改默认。
+M-5：补能立刻补的测试（尤其 H1/H2/H3/M-1/M-3 相关；LOOKBOOK_ENABLED=true 最小集成若成本可控则加）。
+低风险 L-1～L-10：能顺手且不扩大面的写入「可选顺手」清单；不要拖成大重构。
+不要做：付费实机调用、改密钥、push、动正式 .data、接曲库、按 usage 改扣费、做 @场景/@文案。
+
+【必读】
+1. `docs/短视频版-20261208-R9执行复查-Claude.md`（全文，尤其 §0、§C、§E、§F）
+2. `docs/短视频版-20261208拍板-Claude审阅与落地方案.md`、`docs/短视频版-20261208拍板变更说明.md`
+3. `docs/DECISIONS.md` D67～D76；仓库根 `PROGRESS.md`「R9」一节
+4. 代码（按报告证据再核一次行号，可能已漂移）：
+   - `server/src/routes/works.js`（`/use` finding）
+   - `server/src/pipeline/render.js` finalize / needVoice / segment_post
+   - `server/src/routes/index.js` `/finalize`
+   - `server/src/pipeline/flow.js` refreshStalePreviews / segmentPost 幂等键
+   - `server/src/pipeline/analyze.js` bgm 残留检查 fail-open
+   - `server/src/providers/misc/index.js` parseArkSepResult 兜底选轨
+   - `server/src/services.js` applyBrief（删 @ 不清空）
+   - `web/src/pages/Work.jsx` 合成成片按钮 / finding 时用这条做
+   - 相关测试与 `scripts/e2e-mock.mjs`
+5. 流程图 `docs/理想成品流程图/index.html` 里 04、09b、计费阶段「20 积分」相关文案（M-2 改图）
+
+【交付物（必须新建这两个文件）】
+
+1) `docs/短视频版-20261208-R9-6修补方案-Claude.md`
+结构：
+- 0. 一句话结论 + 本轮目标
+- 1. 范围与默认决策（含 M-2 先改图）
+- 2. 逐条修补设计：每条含 问题摘要、证据（文件:行号）、目标行为、具体改法（文件级）、测试/e2e 怎么验、风险
+  顺序：H1 → H2 → H3 → M-1 → M-3 → M-2（文档）→ M-5 测试 → 可选顺手低项
+- 3. 明确「不做」清单
+- 4. 验收标准（npm test / e2e / 文档抽查 / 客户路径）
+- 5. 实机联调仍要留到修好之后的项（对照 MAC_TEST_PLAN §5.7）
+
+H1 修法默认采用复查推荐 (a)：`/use` 接受 `finding`，取消进行中的找爆款任务，find 落库前检查 state；同时补 e2e。若你认为 (b) 禁用按钮更稳，必须写清利弊并仍给出推荐。
+H2：finalize 先等进行中 voice/segment_post；needVoice 按 hash 不一致；同 candidateId 的 segment_post 去重等待；前端 voiceBusy 置灰「配音更新中」；补 e2e「PATCH 后立刻 finalize」。
+H3：fail-closed；同步 DECISIONS D75 / ARCHITECTURE §14.3 一句「检查做不了 = 不用」。
+M-1：兜底排除 composite/mix/original/speaker/vocal；无 type 不兜底 → failed；补单测。
+M-3：applyBrief 在 ready/choosing/创建路径 clearMissing；制作中 revise 不清。
+M-2：改流程图与 09b/计费文案为「每一笔前查余额 / 确认页不设 20 门槛」，与代码一致。
+
+2) `docs/_r9-phase6-prompt-20261208.txt`
+- 写成 **WorkBuddy 可直接粘贴执行** 的提示词（中文，祈使句，条目化）。
+- 开头写清：仓库路径、HEAD 基线 `46f74bc`、本轮默认一个提交（消息建议 `R9-6 修 H1/H2/H3 与中风险副作用`）、未推送、硬性约束（不读密钥、不付费 API、不 sudo、不动正式 .data、不 push）。
+- 条目必须能照做：改哪些文件、改成什么行为、补哪些测试、改哪些文档/流程图、怎么跑 `npm test` 与 `npm run e2e`、汇报格式（改了什么 / 自测结果 / 与方案不一致处以代码为准并说明）。
+- 提示词必须自包含：先读 `docs/短视频版-20261208-R9-6修补方案-Claude.md`，再按条目执行；不要假设读过聊天记录。
+- 客户可见文案遵守项目口径（不要「小样/拆解/高清」等禁用词；对口型/对嘴型按方案统一口径写明）。
+
+【约束】
+- 只读业务代码；可以写上述两个新文件。
+- 动手前 `git rev-parse --short HEAD` 与 `git status --short`，写进方案开头。
+- 行号以你此刻读到的为准；与复查报告不一致时以当前代码为准并注明。
+- 写完两个文件后，在 stdout 用简短中文汇报：文件路径、方案默认范围、提示词大概条目数。

@@ -1,0 +1,62 @@
+.app { display: grid; grid-template-columns: var(--sidebar-w) 1fr; height: 100vh; }
+.sidebar { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 18px 12px; border-right: 1px solid var(--border); background: var(--bg-2); -webkit-app-region: drag; }
+.sidebar > * { -webkit-app-region: no-drag; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 18px; }
+.brand img { width: 30px; height: 30px; }
+.brand .name { font-weight: 700; font-size: 15px; letter-spacing: .01em; }
+.brand .sub { font-size: 11px; color: var(--text-3); }
+.nav-item { display: flex; align-items: center; gap: 11px; padding: 9px 12px; border-radius: var(--radius-sm); color: var(--text-2); font-weight: 500; transition: background var(--dur), color var(--dur); position: relative; }
+.nav-item svg { width: 18px; height: 18px; }
+.nav-item:hover { background: var(--surface-2); color: var(--text); }
+.nav-item.active { background: var(--surface-2); color: var(--text); }
+.nav-item.active::before { content: ''; position: absolute; left: -12px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: var(--brand-grad); }
+.nav-group { margin-top: 14px; padding: 0 12px 6px; font-size: 11px; color: var(--text-3); letter-spacing: .06em; }
+.side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
+.client-pill { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); cursor: pointer; transition: border-color var(--dur); }
+.client-pill:hover { border-color: var(--border-strong); }
+.client-pill .led { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: none; }
+.client-pill .led.on { background: var(--success); box-shadow: 0 0 0 4px var(--success-soft); }
+.client-pill .led.warn { background: var(--warning); box-shadow: 0 0 0 4px var(--warning-soft); }
+.main { min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.topbar { display: flex; align-items: center; gap: 10px; height: 60px; padding: 0 28px; border-bottom: 1px solid var(--border); flex: none; -webkit-app-region: drag; }
+.topbar > * { -webkit-app-region: no-drag; }
+.topbar .crumbs { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-sm); min-width: 0; }
+.topbar .crumbs b { color: var(--text); font-weight: 600; }
+.content { flex: 1; overflow: auto; }
+.page { padding: 28px 32px 64px; max-width: 1360px; margin: 0 auto; }
+.page-head { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 24px; }
+.page-head .grow p { margin: 6px 0 0; }
+.bell { position: relative; }
+.bell .dot { position: absolute; top: 7px; right: 7px; width: 8px; height: 8px; border-radius: 50%; background: var(--brand-2); box-shadow: 0 0 0 2px var(--bg); }
+.notif-panel { position: absolute; top: 52px; right: 20px; width: 380px; max-height: 70vh; overflow: auto; z-index: 30; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); animation: pop-in var(--dur) var(--ease); }
+.notif { display: flex; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: var(--fs-sm); }
+.notif:last-child { border-bottom: 0; }
+.notif .ic { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; flex: none; background: var(--brand-soft); color: var(--brand); }
+.notif .ic svg { width: 16px; height: 16px; }
+.notif.unread { background: linear-gradient(90deg, var(--brand-soft), transparent 60%); }
+.banner { display: flex; align-items: center; gap: 12px; padding: 10px 28px; background: var(--warning-soft); color: var(--text); font-size: var(--fs-sm); border-bottom: 1px solid var(--border); }
+.banner svg { width: 18px; height: 18px; color: var(--warning); }
+@media (max-width: 900px) { .app { grid-template-columns: 1fr; } .sidebar { display: none; } .page { padding: 20px 16px 48px; } }
+
+/* 认证页 */
+.auth { min-height: 100vh; display: grid; grid-template-columns: 1.1fr 1fr; }
+.auth-hero { position: relative; overflow: hidden; padding: 56px; display: flex; flex-direction: column; justify-content: space-between; background: radial-gradient(1200px 600px at -10% -10%, rgba(124,92,255,.35), transparent 60%), radial-gradient(900px 500px at 110% 110%, rgba(244,114,182,.28), transparent 60%), var(--bg-2); border-right: 1px solid var(--border); }
+.auth-hero .h1 { font-size: 44px; line-height: 1.2; }
+.auth-hero .flow { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
+.auth-hero .flow span { padding: 8px 14px; border-radius: var(--radius-full); background: rgba(255,255,255,.06); border: 1px solid var(--border); font-size: 13px; color: var(--text-2); }
+[data-theme="light"] .auth-hero .flow span { background: rgba(255,255,255,.7); }
+.auth-form { display: grid; place-items: center; padding: 40px; }
+.auth-form .box { width: min(400px, 100%); }
+@media (max-width: 900px) { .auth { grid-template-columns: 1fr; } .auth-hero { display: none; } }
+
+/* 验证映射弹窗 */
+.verify-stage { position: relative; border-radius: var(--radius-lg); overflow: hidden; background: #000; border: 1px solid var(--border-strong); min-height: 220px; display: grid; place-items: center; touch-action: none; user-select: none; }
+.verify-stage img { width: 100%; height: auto; cursor: grab; }
+.verify-stage img:active { cursor: grabbing; }
+.verify-stage .live { position: absolute; top: 10px; left: 10px; }
+.verify-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+.verify-steps > div { padding: 12px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
+.verify-steps b { display: block; color: var(--text); font-size: 13px; margin-bottom: 4px; }
+.success-burst { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 28px 0; animation: pop-in var(--dur-slow) var(--ease-spring); }
+.success-burst .ring { width: 72px; height: 72px; border-radius: 50%; display: grid; place-items: center; background: var(--success-soft); color: var(--success); }
+.success-burst .ring svg { width: 36px; height: 36px; }

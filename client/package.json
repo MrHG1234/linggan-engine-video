@@ -1,0 +1,25 @@
+{
+ "name": "@lj/client",
+ "version": "1.0.0",
+ "type": "module",
+ "private": true,
+ "description": "灵感引擎·短视频版 客户端",
+ "main": "dist/main.cjs",
+ "scripts": {
+  "build": "node build.mjs",
+  "start": "node build.mjs && electron .",
+  "agent:mock": "node src/agent/cli.js --mock"
+ },
+ "dependencies": {
+  "@lj/shared": "*",
+  "@lj/media": "*",
+  "playwright-core": "^1.49.0",
+  "@playwright-labs/ghost-cursor": "^1.0.0"
+ },
+ "devDependencies": {
+  "electron": "^33.0.0",
+  "electron-builder": "^25.1.0",
+  "esbuild": "^0.24.0"
+ },
+ "author": "灵感引擎"
+}

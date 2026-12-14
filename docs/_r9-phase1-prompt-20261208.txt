@@ -1,0 +1,78 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 工作。这一轮是「R9-1」。
+
+【背景】
+老板 2026-12-08 拍板（docs/短视频版-20261208拍板变更说明.md 的 P1、P2、P4、P8）：
+- P1：找爆款不再让 AI 看封面打「好不好替换」分；排序/筛选只看抖音数据 + 标题等文本。
+- P4：点「用这条做」后先进入「确认/微调要求」短页（可改 @、补一句），用户确认后才开始制作（后台看原视频 + 写文案…）。确认之前不能花钱。界面不出现「拆解」。
+- P2：存储/流量平台承担（代码里本来就不扣，只加回归测试）。P8：积分逐笔取整、逐笔检查余额的规则不变。
+详细设计见 docs/短视频版-20261208拍板-Claude审阅与落地方案.md 的 §1、§3.1（M1/M2/M3）、§4「Phase 1」表格。先读这三处，再动手。
+
+【先读这些文件】
+server/src/pipeline/find.js、server/src/routes/works.js、server/src/pipeline/flow.js、server/src/pipeline/make.js、server/src/pipeline/render.js（只看 renderHandler 开头的闸门）、server/src/pipeline/analyze.js、server/src/pipeline/script.js、server/src/config.js、server/src/prompts/index.js（swapScore 段）、server/src/providers/llm/mock.js、web/src/pages/Work.jsx（Find 与 BeforeStart）、scripts/e2e-mock.mjs（第 ② 段与「再做一条」）、server/test/pipeline.test.js、server/test/ui-wording.test.js。
+
+【要做的事（逐条对照，做完一条勾一条）】
+1. find.js
+   - 删除 swapScores() 及其调用；新增并导出 textSwapScores(list)：返回 Map(id → { score, reason: '' })。
+     score = typeof c.replicability === 'number' ? round2((heuristicSwap(c) + clamp01(c.replicability)) / 2) : heuristicSwap(c)。
+   - review() 里精评成功和精评失败两条路径都改成 rankBySwap(out, textSwapScores(out), st)。
+   - rankBySwap 签名和公式（0.5 名次 + 0.4 替换分 + 0.1 循环选中）不变；swap_detail 统一给 {}。
+   - SWAP_MIN=0.4、easyLabel（≥0.6 好上手）、D52 的「找到一条先显示一条」逻辑都不变。
+   - 文件头注释去掉「好不好替换打分（看封面）」的说法。
+2. prompts/index.js：删除 PROMPTS.swapScore 整段（SWAP_CRITERIA、VIDEO_CRITERIA 保留）。providers/llm/mock.js：删除 swapScore。
+3. config.js：新增 lookbook: { enabled: bool('LOOKBOOK_ENABLED', false) }；.env.example 加一行（带中文注释：形象预览，默认关；确认页无原片画面、制作页无展示位）。
+4. flow.js：lookbookIfReady 开头判断 if (!S.cfg.lookbook?.enabled) return null；文件头流程注释改成「一键做爆款 → 找爆款 → 用这条做（确认短页，不花钱）→ 就按这个做（看原视频 → 文案 → 配音 → 一段段做）→ 合成成片」。
+5. make.js：第 2 步（形象预览）改成：开关关着 → 如果 lookbook.status 不是 confirmed/skipped，就 S.updateProject(pid, { lookbook: { ...lookbook, status: 'skipped' } }) 然后继续；开着 → 保持原逻辑。第 1 步注释改为「确认后才开始看原视频」。
+6. render.js renderHandler：闸门改为 if (!['confirmed', 'skipped'].includes(p.lookbook?.status)) throw …，报错文案用「请先确认形象预览」（不要出现「定妆图」）。
+7. works.js
+   - POST /api/projects/:id/use：校验对标属于本作品；p.state 必须是 choosing 或 ready（否则报「这条作品已经开始制作了，可以「再做一条」」）；如果 p.storyboard 存在且 storyboard.source.itemId 不等于这条对标的 item_id → 把 storyboard 清成 null；设 selected_benchmark_id、benchmarks 状态（选中的 selected，其余 candidate）、stage='benchmarks'、state='ready'。**不调用 flow.analyze，不排任何任务。**
+   - 新增 POST /api/projects/:id/unuse：只允许 state==='ready'；state='choosing'、selected_benchmark_id=null、本作品 benchmarks 状态 selected→candidate。返回 projectView。
+   - POST /api/projects/:id/start：保留 brief 处理；形象预览锁（「形象预览还在出」）只在 cfg.lookbook.enabled 时生效；如果 !p.storyboard 且没有进行中的 analyze_benchmark → S.flow.analyze(p.id, p.selected_benchmark_id)；然后照旧 S.flow.make。
+   - POST /api/projects/:id/again：去掉 S.flow.analyze(pid, bid)；有对标时新作品 state='ready'、selected_benchmark_id=新 bid（benchmarks 状态 selected）。
+   - workStatus：ready → '等你确认要求'。
+   - PUT /brief：不用改（判断已经放进 lookbookIfReady 里了）。
+   - /batch 不改（底部补充框 +「一起开始」就是确认）。
+8. analyze.js：所有给客户看的进度和日志文字去掉「拆解」「AI 逐个看镜头」：用「正在看原视频」（可以带 i/n）、「原视频看好了」。文件头注释可以保留「拆解」以外的技术说明（注释不展示给客户）。
+9. script.js / render.js：「请先完成拆解」→「原视频还没看完」。全仓 grep「拆解」，客户可见的字符串（server/src、web/src，Admin.jsx 除外）一个不留。
+10. web/src/pages/Work.jsx：
+   - Find 里的 use() 不变（POST /use 之后 reload，会进入 ready）。
+   - BeforeStart 改成确认短页（组件可以改名 Confirm）：
+     左栏：不要用 OriginalVideo（它会显示「正在看原视频…」转圈）；改成封面图 + 一个「去抖音看原视频」链接（bm.item.url，target=_blank，referrerPolicy=no-referrer），一行小字「选中的爆款」。
+     右栏：标题「确认一下要求」；Composer 预填 p.briefRaw（保留 @ 选择和 NewAssetBridge，800ms 防抖 PUT /brief 照旧）；一行小字「确认后开始：先看原视频，再写文案、配音，一段一段做出来。」；主按钮「就按这个做」（AsyncButton，POST /start 带 { brief }）；次按钮「换一条」（POST /unuse，然后 reload）。
+     形象预览块只在 p.lookbook?.url 存在或正在出时渲染（开关默认关，正常看不到）；删掉「@ 了人物和产品后，这里会先出一张形象预览。」这句。
+   - 界面文字遵守 server/test/ui-wording.test.js（不能有：拆解、候选、模型、成本、定妆图等）。
+11. 测试
+   - server/test/pipeline.test.js：删掉 swapScore mock 那个测试；新增 textSwapScores：有 replicability 时取平均、没有时等于 heuristicSwap；rankBySwap 原有断言保留。
+   - 新增或扩展 server/test/works.test.js（或新文件 server/test/confirm.test.js，参照现有测试搭 app 的方式；如果现有测试没有现成的 app 夹具，就用 flow 和 cfg 的单元级测试）：开关关着时 lookbookIfReady 返回 null；workStatus(ready) 文案。
+   - P2 回归：在 billing.test.js 加一个断言——record 只接受业务 kind；或者扫一遍 server/src 里 recordCost 的 kind 列表，确认不出现 storage/tos/traffic（写成测试，用读源码 + 正则即可）。
+   - scripts/e2e-mock.mjs 第 ② 段重写：
+     a) POST /use 之后等 2 秒，断言：jobs 表里本作品的 analyze_benchmark、lookbook、write_script、render 都是 0 个；/api/me/credits 的余额和 /use 之前一样。日志「确认前 0 任务 0 扣费 ✓」。
+     b) POST /unuse → 断言 state==='choosing'；再 POST /use 选同一条 → state==='ready'。
+     c) 删掉原来形象预览出图、重出、开始按钮被锁、形象预览扣 2 次那几条断言。
+     d) 第 ③ 段 POST /start 之后断言很快出现 analyze_benchmark 任务（后面流程不变）。
+     e)「再做一条」：断言新作品 state==='ready'，并且 jobs 里没有 analyze_benchmark。
+     f) E2E_KEEP 那段输出的字段不变。
+12. 跑 node scripts/gen-prompts-doc.mjs 重新生成 docs/PROMPTS.md（swapScore 应该消失）。
+
+【验收（全部满足才算完成）】
+- npm test 全绿；npm run e2e 全绿（约 1～2 分钟），日志里有「确认前 0 任务 0 扣费 ✓」。
+- grep -rn "swapScore\|swapScores" server/src web/src → 只允许剩注释里的历史说明（最好一个都不剩）。
+- grep -rn "拆解" server/src web/src → 只剩注释和 web/src/pages/Admin.jsx。
+- docs/PROMPTS.md 已重新生成。
+
+【硬约束（违反任何一条都要停下来汇报）】
+- 只改本仓库 ~/WorkBuddy/短视频引擎 里的文件；不改仓库外的任何文件。
+- 不 push；不改 git remote；不 force 操作。
+- 不读 .env、server/.env、任何密钥文件、.claude-run；不打印环境变量。
+- 不调用任何真实或付费接口：只用 PROVIDER_MODE=mock（npm test / npm run e2e 本身就是 mock + 临时数据目录 + 临时端口）。
+- 不登录抖音；不启动 Electron 客户端；不 sudo；不 kill 任何进程。
+- 不碰真实数据目录 .data；不占用 8787/8789/8790/5173 端口（需要起服务时用 e2e 脚本那种临时端口 + mkdtemp 临时 DATA_DIR）。
+- 不删除用户数据；不删除 docs/ 下已有文件。
+- 不改本 phase 范围以外的行为（不要顺手做 Phase 2～5 的事：480p/720p、花字、分轨都不动）。
+
+【提交约定】
+- 只 git add 本 phase 改动的文件（逐个列出来再 add）；不要 add docs/_* 开头的文件、docs-for-guide.tgz、docs/理想成品流程图*、以及别的未跟踪文件。
+- 一个提交，信息：「R9-1 找爆款取消封面打分；用这条做→确认短页（确认前不花钱、可换一条）；形象预览开关默认关；去掉客户可见的「拆解」」
+- 不 push。
+
+【完成汇报（中文，简短）】
+改了哪些文件（每个一行说明）；新增或修改了哪些测试；npm test / npm run e2e 的结果（贴最后几行）；有没有偏离方案的地方以及原因；commit hash。

@@ -1,0 +1,78 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 工作。这一轮是「R9-3」。前提：R9-2 已提交，npm test / npm run e2e 全绿。
+
+【背景】
+老板 2026-12-08 拍板 P7/P9（docs/短视频版-20261208拍板变更说明.md）：
+- P7：抽帧把握原片整体的剪辑气质、画质感觉、常见排版习惯，作为参考写进「风格锚」；生成出来的片子自身的剪辑风格、排版、逻辑必须自洽（前后段一致、字幕/花字层级清楚、节奏不打架）；和原片比可以微调，花字不必和原片坐标、样式一一对应。旧的「每一处花字的框/颜色/动效逐处照抄再叠回去」降级。口播仍靠转文字后改写；镜头切段、人脸/产品信号照旧为换人换货服务。
+- P9：逐镜头关键帧不必为像素级花字硬抠 3 张；给出更省、又不漏生成原料的策略；真片抽检后再加，不臆测最优帧数（所以要做成开关）。
+详细设计见 docs/短视频版-20261208拍板-Claude审阅与落地方案.md 的 §1（P7/P9 行）、§2.3、§3.1 M6、§4「Phase 3」表格、§5.2（排版规则）、§6.1～6.5（完整提示词）。先通读这些，提示词照 §6 原文粘贴。
+
+【先读这些文件】
+server/src/pipeline/analyze.js、server/src/pipeline/texts.js、server/src/pipeline/compose.js、server/src/pipeline/render.js（buildPrompt、ensureCleanClip、contracts、textContract 两步）、server/src/pipeline/assets.js（lookbookHandler 的 styleAnchor）、server/src/prompts/index.js（shotVision/analysis/segmentContract/textContract/qc）、server/src/providers/llm/mock.js（shotVision）、packages/media/src/index.js（overlayEvents、buildAss）、server/src/config.js、server/test/texts.test.js、scripts/e2e-mock.mjs（文字契约断言那段）。
+
+【要做的事】
+1. config.js：vision.shotFrames = env('SHOT_VISION_FRAMES', 'auto')（只认 auto/3/2/1，其他值当 auto）；vision.styleFrames = int('STYLE_ANCHOR_FRAMES', 6)（限制在 3～10）。.env.example 同步加两行并写注释（客户电脑照旧抽 3 张，这里只决定送几张给 AI 看；真片抽检后再调；设 3 = 回到原来的做法）。
+2. analyze.js
+   - 新增并导出 pickShotFrames(shot, mode)：available = ['first','mid','last'].filter(k => shot.keyframes?.[k])；
+     mode '3' → available；'2' → first+last（缺的用 mid 补）；'1' → mid（没有就 first）；
+     'auto' → duration ≤1.5 用 '1'，≤4 用 '2'，否则 '3'。返回去重后、按时间排好序的帧名数组。
+   - 逐镜头那一步：只送 pickShotFrames 选中的帧，图片 label 用「首帧(first)」「中间帧(mid)」「尾帧(last)」；S.llm 的参数里加 frameLabels；结果写成 vision = { ...结果, framesSent }（出错兜底那条路径也要带上 framesSent）。
+   - 镜头都看完以后，新增 ctx.step('style')：
+     · 取各镜头的 keyframes.mid（没有就 first），按时间均匀挑 cfg.vision.styleFrames 张（镜头不够就全用）；
+     · data = await S.llm(ctx, 'styleAnchor', { shotCount, avgShotSec, durationSec: meta.duration, texts: collectTexts(shots), frameTimes }, { vision: true, images, label: '看原视频' })；
+     · 返回 normalizeStyleAnchor(data)；出错时返回 normalizeStyleAnchor(null)（默认样式）并 ctx.warn（内部日志，文字里不要出现「风格锚」以外的技术词）。
+   - P8 analysis 那一步之后：storyboard.styleAnchor = normalizeStyleAnchor(styleData, analysis?.styleAnchor)（把旧的 4 个词作为兜底合进去）。
+   - 进度文字只用「正在看原视频」。
+3. texts.js
+   - collectTexts(shots)：按 sh.vision.framesSent（没有就当 ['first','mid','last']）推时间：送出去的帧按 first<mid<last 排序，帧 k 的时刻 t_k（first=start、mid=中点、last=end），它「管」的时段 = [前一帧和它的中点, 它和后一帧的中点]，两头分别延伸到镜头的 start/end。文字的 frames 和 framesSent 取交集；交集为空或者 framesSent 只有 1 张 → 整个镜头。时间 = 交集里各帧所管时段的并集（取最小 start、最大 end）。end 至少 start+0.6。输出的 item 只保留 { id, shotIndex, text, box, style, start, end }（不再带 color/stroke/bg/anim）。
+   - 新增 normalizeStyleAnchor(data, legacy)：按方案 §6.2 末尾的说明补齐默认值；返回值除了 look/editing/layout/textStyle，还要带顶层 color/lighting/composition/mood（取 look 里的值，没有就用 legacy 的）。默认值：title { color:'#FFFFFF', stroke:'#000000', bg:'', size:'large', bold:true, anim:'pop' }；subtitle { color:'#FFFFFF', stroke:'#000000', bg:'', size:'medium', bold:true }；emphasis { color:'#FFE14D', stroke:'#000000', bg:'', size:'medium', bold:true, anim:'pop' }；layout { titleY:0.1, subtitleY:0.76, emphasisZone:'middle', align:'center' }。颜色必须是 #RRGGBB（大小写都行），否则用默认；anim 只认 none/pop/zoom/fade/slide/typewriter；subtitleY 限制在 [0.62,0.82]，titleY 限制在 [0.06,0.4]。
+   - 新增 styledOverlays(contract, anchor)：严格按方案 §5.2 的 1～8 条实现（输入相同输出就相同，不用随机数）。输出 { text, start, end, box:{x,y,w,h}, color, stroke, bg, bold, anim }，可以直接交给 overlayEvents。
+   - 新增 styledSubtitle(anchor, contract) → { y, color, stroke, bold }：y = clamp(anchor.layout.subtitleY ?? 原字幕框底边 ?? 0.76, 0.62, 0.82)。
+   - normalizeContract：长度上限改为 Math.max(8, Math.ceil([...t.text].length * 1.5))。
+   - modelTextPrompt：换成方案 §6.5 的新文案。
+   - overlayItems / subtitleY：compose 不再用；如果没有别的引用就删掉，并删掉对应的旧测试。
+4. compose.js：overlays = S.cfg.textRenderMode === 'overlay' ? styledOverlays(contract, p.storyboard.styleAnchor) : []；字幕用 styledSubtitle(p.storyboard.styleAnchor, contract)：buildAss(…, { …, overlays, subtitleY: sub.y, subtitleStyle: { color: sub.color, stroke: sub.stroke, bold: sub.bold } })。注释改为「花字内容按契约，样式和位置按全片统一的风格锚」。
+5. packages/media/src/index.js buildAss：新增可选参数 subtitleStyle（color/stroke/bold），用它生成字幕 Style 行的 PrimaryColour/OutlineColour/Bold；不传时输出和现在逐字节一致（加一个单测：不传 subtitleStyle 时输出和改动前一样，可以对比快照字符串里的关键字段）。overlayEvents 不改。
+6. render.js：buildPrompt 的 overlay 无字说明换成方案 §6.5 的句子；contracts 那一步传 styleAnchor: p.storyboard.styleAnchor || p.storyboard.analysis?.styleAnchor。
+7. assets.js lookbookHandler：styleAnchor 改成 p.storyboard?.styleAnchor || p.storyboard?.analysis?.styleAnchor。
+8. prompts/index.js（照方案原文粘贴）：
+   - §6.1 替换 shotVision 整段；
+   - §6.2 在 shotVision 后面新增 styleAnchor 整段；
+   - §6.3 替换 textContract 的 system（title、source 末尾追加「；2026-12-08 拍板 P7：只管内容，样式全片统一」）；
+   - §6.4 在 segmentContract 第 6 条后面加第 7 条「全片自洽」（Phase 2 已经改过的两处保持不变）；
+   - 跑 node scripts/gen-prompts-doc.mjs。
+9. providers/llm/mock.js：
+   - shotVision：texts 去掉 size/color/stroke/bg/anim；frames 按 meta.framesSent 截取（mock 调用时在 meta 里带上 framesSent）；字幕那一项保留 style '字幕'（e2e 要用它断言契约 delete）。
+   - 新增 styleAnchor(meta)：返回一份完整 JSON（look/editing/layout/textStyle，值参照默认值，可以略有不同，比如 title.anim:'zoom'），保证 e2e 走得通。
+   - 确认 mock 的分发方式（按 task 名找同名函数），新 task 'styleAnchor' 能路由到。
+10. 测试（server/test/texts.test.js 为主，必要时新建 server/test/style.test.js）：
+    - pickShotFrames：1.0 秒 → ['mid']；3 秒 → ['first','last']；6 秒 → 三张；mode '3' 时 1.0 秒也是三张；缺 mid 时 '1' 退到 first。
+    - collectTexts：framesSent=['mid'] → 整个镜头；['first','last'] 时只在 first 出现 → [start, 中点]；三帧且只在 mid → [(start+mid)/2, (mid+end)/2]。
+    - normalizeStyleAnchor：null → 全默认且带 color/lighting/composition/mood；非法颜色和越界 y 会被纠正；legacy 的 4 个词能合进来。
+    - styledOverlays：同类的 color/stroke/anim 全部相同；所有 box.y ∈ [0.06, 0.70]，且 y+h ≤ 0.82；时间重叠的两项纵向不相交；同一输入两次调用结果 deepEqual；delete 和字幕类不出现。
+    - normalizeContract 新上限。
+    - 旧的「照原片样式」测试改掉或删掉。
+11. scripts/e2e-mock.mjs：保留「文字契约不对」的断言；新增断言 storyboard.styleAnchor?.textStyle?.title 存在；每个 shots[i].vision.framesSent 是非空数组；导出的 字幕/花字 ASS（如果 compose 没有落盘 ASS，就直接调用 styledOverlays(textContract, styleAnchor) 检查）里所有花字 y 都在安全区内。日志「花字按全片统一样式排版 ✓」。
+
+【验收】
+- npm test 全绿；npm run e2e 全绿，并且日志里有「花字按全片统一样式排版 ✓」。
+- docs/PROMPTS.md 已重新生成，里面有 styleAnchor；shotVision 里不再出现「颜色、描边、底框、风格、动效」这组要求。
+- SHOT_VISION_FRAMES=3 时 pickShotFrames 的行为和改动前一致（有单测）。
+
+【硬约束（违反任何一条都要停下来汇报）】
+- 只改本仓库 ~/WorkBuddy/短视频引擎 里的文件；不改仓库外的任何文件。
+- 不 push；不改 git remote；不 force 操作。
+- 不读 .env、server/.env、任何密钥文件、.claude-run；不打印环境变量。
+- 不调用任何真实或付费接口：只用 PROVIDER_MODE=mock。
+- 不登录抖音；不启动 Electron 客户端；不 sudo；不 kill 任何进程。
+- 不碰真实数据目录 .data；不占用 8787/8789/8790/5173 端口。
+- 不删除用户数据；不删除 docs/ 下已有文件。
+- 不改客户电脑端的抽帧（client/src/agent/prep.js 不动）；不改擦字（ensureCleanClip / eraseText 不动）；不砍 P8 analysis；不做分轨（Phase 4）。
+- 客户界面文字遵守用词测试（「风格锚」只出现在内部代码和日志里，不要出现在 web/src）。
+
+【提交约定】
+- 只 git add 本 phase 改动的文件；不要 add docs/_*、docs-for-guide.tgz、docs/理想成品流程图*、以及别的未跟踪文件。
+- 一个提交：「R9-3 全片风格锚（统一画质/剪辑气质/文字样式）；花字内容按契约、样式按风格锚统一排版；送给 AI 看的帧按镜头长短 1~3 张（可切回 3 张）」
+- 不 push。
+
+【完成汇报（中文，简短）】
+改动文件清单；新增测试清单；e2e 关键日志；styledOverlays 有没有偏离方案 §5.2 的地方以及原因；commit hash。

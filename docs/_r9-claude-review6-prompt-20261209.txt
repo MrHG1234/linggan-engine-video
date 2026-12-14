@@ -1,0 +1,64 @@
+你在 Mac 仓库 ~/WorkBuddy/短视频引擎 做**只读复查**。当前分支 main，HEAD 应该是 `b0c5ba8`（2026-12-09 00:45「R9-6 修 H1/H2/H3 与中风险副作用」），父提交应该是 `46f74bc`（R9-5b）。R9 各提交都**未推送**。
+
+【本轮唯一任务】
+老板说 WorkBuddy 已经按 R9-6 方案改好了，要你回头检查：**R9-6 方案和提示词里要求的事，做完了没有、做对了没有、有没有带来新问题或副作用。**
+不要因为「上一轮已经复查过、这一轮是按方案修的」就放宽。所有结论都要你自己用 `git show` / `grep` / 读代码核实。
+
+【必读材料】
+1. 本轮提交：`git show --stat b0c5ba8`，再 `git show -p b0c5ba8` 看关键 diff。已知改了 23 个文件、+698/−160，含：
+   PROGRESS.md、docs/ARCHITECTURE.md、docs/DECISIONS.md、docs/MAC_TEST_PLAN.md、流程图 index.html / assets/flow.js / README.md、scripts/e2e-mock.mjs、server/src/billing/index.js、server/src/customer-text.js、server/src/pipeline/analyze.js、compose.js、find.js、flow.js、render.js、server/src/providers/misc/index.js、server/src/routes/index.js、works.js、server/src/services.js、server/test/audio-sep.test.js、finalize.test.js、works.test.js、web/src/pages/Work.jsx。
+   `git log --oneline 46f74bc..HEAD` 看有没有别的提交；`git status --short` 看工作区。`docs/_*.txt`、`docs/_*.sh`、`docs-for-guide.tgz`、两份流程图需求说明、`docs/理想成品流程图/_check/`、两份 Claude 报告是未跟踪的辅助文件，属正常，不要动。
+2. 本轮的方案（验收基准）：`docs/短视频版-20261208-R9-6修补方案-Claude.md`。重点 §0 目标、§1 范围与默认决策、§2 逐条修补设计（2.1 H1、2.2 H2、2.3 H3、2.4 M-1、2.5 M-3、2.6 M-2、2.7 M-5 测试、2.8 可选顺手 O-1～O-9、2.9 文档同步）、§3 明确「不做」、§4 验收标准。
+3. 交给 WorkBuddy 的执行提示词：`docs/_r9-phase6-prompt-20261208.txt`。逐条对照它的步骤 1～10。
+4. 上一轮复查（问题来源）：`docs/短视频版-20261208-R9执行复查-Claude.md` 的 §E 风险分级（高 H1/H2/H3、中 M-1～M-5、低 L-1～L-10）和 §F 建议。
+5. 拍板口径背景：`docs/DECISIONS.md` D67～D77、根目录 `PROGRESS.md`、`docs/ARCHITECTURE.md`、`docs/MAC_TEST_PLAN.md` §5.7。
+
+【本轮默认范围（方案 §1）】
+- 必修：H1（/use 接受 finding，停掉找爆款并释放抖音号会话锁）、H2（finalize 先等进行中的配音/对口型，按 hash 补配音，segment_post 去重防重复扣，前端置灰，合成中不收改文案）、H3（残留人声检查 fail-closed：「检查做不了 = 不用」）、M-1（方舟兜底排除混合/人声轨，没有 type 不兜底）、M-3（确认页删 @ 真的去掉产品/人物/声音，只在开始制作前）。
+- M-2：默认只改图/文档，对齐代码「每一笔前查余额，不设 20 积分门槛」；不加门槛代码。另有一行前端：找爆款页显示「余额不足，充值后继续」。
+- M-4：不改代码，只在 MAC_TEST_PLAN §5.7④ 补对比步骤。
+- M-5：补测试。
+- 建议顺手（默认做）：O-1 统一「对口型」、O-2 /start 只接受 ready、O-3 lookbook 接口在开关关闭时拒绝、O-4 文档/注释、O-5 analyze 接口在确认前拒绝。
+- 可选不做：O-6 /refind 先停旧任务、O-7 25 屏积分明细逐行对齐、O-8 ui-wording 扩扫、O-9 删检查临时文件。没做这些不算问题，但要写明「未做，属可选」。
+- 明确不做：见方案 §3。若误做了，要指出。
+
+【检查维度（报告按此结构写）】
+A. **逐条对照表**：H1、H2、H3、M-1、M-3、M-2、M-4、M-5、O-1～O-5。每条状态只能是：已做对 / 部分做对 / 没做 / 改法不同但可接受 / 改错了。每条附证据（文件:行号 或 diff），并写清「方案要求的目标行为」和「代码现在的实际行为」是否一致。
+   特别要核：
+   - H1：finding 状态点「用这条做」能否进确认页；找爆款任务是否真的停、抖音号会话锁是否释放；find 任务稍后结束时会不会把状态改回去或删掉已选条目；错误文案是否还说「已经开始制作了」。
+   - H2：finalize 是否先等本作品进行中的 voice 和 segment_post（顶层的也算）；是否按「任一句配音 hash 对不上」补配；同一版同一份配音是否只对一次口型、只扣一次；合成中改文案/改配音是否被拒且文案是「正在合成成片，好了再改」；前端配音更新中是否置灰并显示「配音更新中，好了就能合成」；等待会不会死等、会不会在失败时把作品卡在 finalizing。
+   - H3：转文字失败、探测时长失败、测音量失败，是否都按不过关回退相近音乐；有没有仍 fail-open 的分支；会不会把原音轨当背景音乐。
+   - M-1：兜底选轨是否排除 composite/mix/original/speaker/vocal 等；没有任何 type 时是否判失败而不是取第一条；只有一条轨时的行为。
+   - M-3：确认页、创建、批量、/start 带 brief 时，删掉的 @ 是否清掉上次由 @ 带进来的产品/人物/声音；制作中的 revise、/again 是否不被误清；会不会清掉客户手动上传、不是 @ 带进来的素材。
+   - M-2：流程图 04/03/09b/计费阶段/总图/README 是否不再把「20 积分门槛」当现行口径；找爆款页是否加了余额不足提示；有没有误加门槛代码。
+   - O-1～O-5 各自是否落地。
+B. **测试是否真的覆盖**：`npm test` 条数（上一轮 107）和结果；新增的 works.test.js / finalize.test.js / audio-sep.test.js 断言是否真的验证了 H1/H2/H3/M-1/M-3，还是只走了 mock 的顺路。`npm run e2e` 是否通过，新增日志是否出现方案 §4 写的那几句。指出测试盲区。
+C. **副作用与回归**（逐项给结论 + 证据）：
+   - 计费：确认前是否仍零扣费；对口型是否可能重复扣或漏扣；等待/补配是否引入新的扣费笔；存储类是否仍不扣。
+   - 状态机：finding → 确认页；/start 非 ready 是否安全；finalizing 卡住或失败回滚；老作品旧状态重启。
+   - 客户可见文案：禁用词（小样、拆解、高清等，以 server/test/ui-wording.test.js 的 BANNED 为准）；「对嘴型」在 server/src 与 web/src 是否为 0。
+   - 并发与锁：停找爆款、segment_post 去重、finalize 等待，有没有竞态、重复任务、锁没释放。
+   - R9-1～R9-5b 已通过的行为有没有被这次改动弄坏（720p 直出、确认页零扣费、风格锚、分轨回退、形象预览默认关）。
+D. **文档一致性**：DECISIONS D71/D75/D77、ARCHITECTURE §9/§10/§14.3、MAC_TEST_PLAN §5.7、PROGRESS 的 R9-6、流程图。区分「标明历史/已废止」和「仍当现行口径的旧说法」。
+E. **风险分级**：阻断 / 高 / 中 / 低。每条：问题、证据、影响、核对路径、建议修法（只写在报告里）。
+   「阻断」= 客户多扣/错扣费、流程卡住、成片用了原音轨、或与拍板相反。纯措辞不算阻断。
+   上一轮的 H1/H2/H3、M-1、M-3、M-2 要明确写「已关闭 / 仍在 / 修出了新问题」。
+F. **建议下一步**：要不要再开一小轮修补；哪些只能靠实机联调（对照 MAC_TEST_PLAN §5.7）验证。若要修补，列出可直接贴给 WorkBuddy 的条目。
+
+【交付】
+1. 完整报告写入**新文件**：`docs/短视频版-20261209-R9-6执行复查-Claude.md`
+   开头先给「总体结论」：R9-6 能不能认为修好（是 / 否 / 带条件的是），阻断 / 高 / 中 / 低 各几条，以及上一轮三条高是否关闭。
+2. stdout 用中文简短汇报：总体结论 + 各级条数 + 报告路径 + 若仍有问题，列前几条。
+
+【禁止】
+- 不要改业务代码（server/、client/、web/、packages/、scripts/）、不要改测试、不要改已有文档。
+- 只允许新增上面那一个报告 md。不要改、删、重命名其它文件。
+- 不 commit、不 push、不 git stash / reset / checkout。
+- 不读 `.env` 或任何密钥 / 令牌文件（`.env.example` 可以读）。
+- 不调用付费 API、不登录抖音、不 sudo、不起 Electron、不启动常驻服务。
+- 不占 8787 / 8789 / 8790 / 5173。
+- 可以跑 `npm test`。`npm run e2e` 用临时端口和临时数据目录，也可以跑；跑完用 `git status --short` 确认没有改动被跟踪文件。不要为了凑绿改测试。
+- 不要运行会重写文件的脚本（上一轮误跑过 `node scripts/gen-prompts-doc.mjs`）。
+- 结束前跑 `git status --short` 与 `git rev-parse --short HEAD`，在报告末尾写明：HEAD 仍是 b0c5ba8，除新增报告外没有改动其它文件。
+
+质量优先。先看 diff 和代码再下结论，禁止空泛夸奖。没有问题的项也要写「核过了，证据是……」。

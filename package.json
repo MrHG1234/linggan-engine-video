@@ -1,0 +1,37 @@
+{
+  "name": "lingjing-video",
+  "private": true,
+  "version": "1.0.0",
+  "description": "灵感引擎·短视频版 —— 抖音爆款视频结构复刻工具（客户端 + 服务端）",
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/media",
+    "server",
+    "web",
+    "client"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "start": "npm run -w server start",
+    "build": "npm run -w web build",
+    "test": "node --test --test-concurrency=1 \"packages/*/test/*.test.js\" \"server/test/*.test.js\" \"client/test/*.test.js\"",
+    "e2e": "node scripts/e2e-mock.mjs",
+    "client": "npm run -w client start",
+    "dist:mac": "bash scripts/package-mac.sh",
+    "dist:win": "bash scripts/package-win.sh"
+  },
+  "allowScripts": {
+    "ffmpeg-static@5.3.0": true,
+    "esbuild@0.24.2": true,
+    "esbuild@0.25.12": true,
+    "electron@33.4.11": true
+  },
+  "devDependencies": {
+    "@babel/parser": "^7.29.15",
+    "@babel/traverse": "^7.29.16"
+  }
+}

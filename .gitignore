@@ -1,0 +1,20 @@
+.claude-run/
+node_modules/
+.env
+*.log
+dist/
+.data/
+web/dist/
+client/dist/
+client/release/
+*.env
+.env.*
+!.env.example
+.DS_Store
+coverage/
+
+# publish safety
+.workbuddy/
+docs-for-guide.tgz
+ref/lou3_pipeline_and_test.tgz
+*.tgz

@@ -1,0 +1,32 @@
+I revised the plan in place and wrote the new all-batches prompt. I didn't change any tracked source files, commit, push, read `.env`, or start any service.
+
+**The two files**
+- Revised plan: `docs/短视频版-20261209-界面按流程图还原方案-Claude.md`
+  - A new top section, "Wayne 12-09 拍板", lists each of the 4 decisions and where it lands.
+  - §3 conflict list: the 4 old open items are marked decided, and I added C-21～C-29, which set the rules for @场景/@文案, the original-video download, and how recognition charges show up.
+  - §4 batch plans and the §5 prompts for B2, B3, B6 and B7 are rewritten to match.
+  - All new line references were checked against `b0c5ba8`.
+- All-batches prompt: `docs/短视频版-20261209-界面还原-全部批次-WorkBuddy提示词.md`
+  - Self-contained: goal and acceptance standard, files to read, the 4 decisions with code locations, hard limits, and what each batch from B0 to B7 changes and how it's accepted.
+  - After each batch, `npm test`, `npm run e2e` and the ui-wording test must all pass before the next batch; if one can't be made green, WorkBuddy stops and writes a status note.
+  - It includes the screenshot comparison method (port 8795, mock only, stop only its own process IDs) and the outline of the final summary document.
+
+**Batch and time changes: 18 → 23 working days**
+| Batch | Change |
+|---|---|
+| B2 | 3 → 3.5 days: recharge tiers in config, and 1 元 = 100 积分 for charging too |
+| B3 | 1.5 → 3 days: save the original video when the detail page opens, then reuse it when work starts |
+| B6 | 3.5 → 6 days: recognition charges credits, and @场景/@文案 are fully built in |
+| B7 | 2 → 2.5 days: one row in the credits page for charges that aren't tied to a video |
+
+If WorkBuddy runs everything in one go, expect about 2–3 weeks, or 4–5 weeks including our review and fixes.
+
+**Two new items that need Wayne's OK (I set defaults, and WorkBuddy will use them unless he says otherwise)**
+- **W-5:** Should charging also use 1 元 = 100 积分? Today charges are cost in 元 × 10 积分 × 2. If only the recharge rate changes, customers get 10 times as much for the same money. My default: change both, so customers pay the same in 元 but every credit number is 10 times bigger.
+- **W-6:** Should existing balances be multiplied by 10 once? My default: yes, done once, with a line in the credits history. WorkBuddy will only test this on throwaway data; it should be switched on for real accounts only after Wayne confirms.
+
+**Two places where the screen will knowingly differ from the flowchart**
+- The 09b small print currently says the video isn't downloaded, which is no longer true. It becomes "原视频已经存好，开始做时直接用，不用再下载…"; if the download failed, the original sentence stays.
+- The credits page (screen 25) gets an extra row, "素材与人物（不属于某条作品）", for charges like product recognition that don't belong to any one video.
+
+Opening the detail page will now download from Douyin earlier than today, so Douyin traffic and risk-control exposure go up. Wayne's decision accepts this; it reverses the earlier rule D64 ("don't download just for browsing").

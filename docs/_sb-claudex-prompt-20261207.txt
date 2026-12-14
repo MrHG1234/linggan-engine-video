@@ -1,0 +1,3 @@
+请完整阅读并严格执行需求说明：/Users/wayne/WorkBuddy/短视频引擎/docs/理想成品流程图-需求说明-20261207.md
+
+要点重申：只在 /Users/wayne/WorkBuddy/短视频引擎/docs/理想成品流程图/ 下创建文件（index.html + 本地 assets + README.md + _check 截图）；不改任何产品代码、不 commit、不 push；不读 .env/密钥/.claude-run；不调用付费接口、不登录抖音、不启动 Electron；不碰 8787/8789/8790/5173 端口的服务；任何时候都不要 kill 或 pkill 进程（自己起的静态服务器用 19100 以上端口，只按它自己的 PID 停）。开工前先读 Impeccable 设计技能（说明 §2 的路径）并照做。质量第一，不要为了省事减少屏幕或简化画面。做完按说明 §9 自检，并按 §11 输出中文总结。
