@@ -13,10 +13,14 @@ export function makeSeedream(cfg, { fetchImpl = fetch } = {}) {
   return {
     name: 'seedream',
     async edit({ prompt, images = [], size = '1440x2560' }) {
-      const r = await httpJson(`${cfg.ark.baseUrl.replace(/\/$/, '')}/images/generations`, {
+      const call = (extra) => httpJson(`${cfg.ark.baseUrl.replace(/\/$/, '')}/images/generations`, {
         headers: { Authorization: `Bearer ${needKey(cfg.ark.apiKey, 'ARK_API_KEY')}` }, fetchImpl, label: 'Seedream', timeoutMs: 180000,
-        body: { model: cfg.image.model, prompt, image: images.map((i) => i.url || i), size, response_format: 'url', watermark: false, sequential_image_generation: 'disabled' },
+        body: { model: cfg.image.model, prompt, image: images.map((i) => i.url || i), size, response_format: 'url', watermark: false, ...extra },
       });
+      let r;
+      // sequential_image_generation 只有 Seedream 4.x 认；配的是更早的版本会 400 InvalidParameter（12-18 真机）→ 去掉这个参数再请求一次
+      try { r = await call({ sequential_image_generation: 'disabled' }); }
+      catch (e) { if (!/sequential_image_generation/.test(String(e?.message || ''))) throw e; r = await call({}); }
       const url = r?.data?.[0]?.url;
       if (!url) throw new AppError(ERR.PROVIDER_ERROR, 'Seedream 未返回图片');
       return { buffer: await fetchBuffer(url, { fetchImpl }), format: 'jpg', cost: { provider: 'seedream', model: cfg.image.model, yuan: 0.25 } };

@@ -1,10 +1,12 @@
-// 客户端本地处理：下载后探测、切镜头、抽关键帧、切生成段（默认 ≤12 秒，SEGMENT_MAX_SEC）、上传对象存储。
+// 客户端本地处理：下载后探测、抽关键帧、上传对象存储。
+// 注意（2026-12-15 改造）：这里**不再**按 5 秒机械切生成段。
+// 分段必须由 AI 看完内容后按语义决定（见 server/src/pipeline/analyze.js 的 semantic 步骤），
+// 这里切出来的段边界和服务端最后要用的段边界对不上，切了也是白编码白上传。
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { probe, detectShots, extractKeyframes, cutSegment, extractFrame } from '@lj/media';
-import { planSegments, SEGMENT_MAX_SEC, SEGMENT_MIN_SEC } from '@lj/shared';
+import { probe, detectShots, extractKeyframes, extractFrame } from '@lj/media';
 
-export async function prepVideo(file, { workDir, segment = { max: SEGMENT_MAX_SEC, min: SEGMENT_MIN_SEC }, onProgress = () => {} }) {
+export async function prepVideo(file, { workDir, onProgress = () => {} }) {
   mkdirSync(workDir, { recursive: true });
   onProgress({ stage: 'probe', text: '读取视频信息' });
   const meta = await probe(file);
@@ -13,13 +15,9 @@ export async function prepVideo(file, { workDir, segment = { max: SEGMENT_MAX_SE
   onProgress({ stage: 'keyframes', text: `抽取 ${shots.length} 个镜头的关键帧` });
   const kfs = await extractKeyframes(file, shots, join(workDir, 'keyframes'));
   const cover = await extractFrame(file, Math.min(0.5, meta.duration / 2), join(workDir, 'cover.jpg'), { width: 720 });
-  const segs = planSegments(shots, { max: segment.max, min: segment.min, total: meta.duration });
-  const clips = [];
-  for (const s of segs) {
-    onProgress({ stage: 'segments', text: `切分生成段 ${s.index + 1}/${segs.length}` });
-    clips.push(await cutSegment(file, s.start, s.end, join(workDir, 'segments', `seg_${String(s.index).padStart(2, '0')}.mp4`)));
-  }
-  return { meta, shots: shots.map((s, i) => ({ ...s, keyframes: kfs[i] })), segments: segs.map((s, i) => ({ ...s, clip: clips[i] })), cover };
+  onProgress({ stage: 'shots', text: `识别到 ${shots.length} 个镜头` });
+  // segments 留空：真正的分段在服务端 AI 分析后决定（客户端只管探测和抽帧）
+  return { meta, shots: shots.map((s, i) => ({ ...s, keyframes: kfs[i] })), segments: [], cover };
 }
 
 /** 把 prep 结果的本地文件上传，返回带存储 key 的清单 */

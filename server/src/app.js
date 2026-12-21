@@ -86,7 +86,7 @@ export async function createApp(overrides = {}, { startWorker = true, logger = f
 
   const webDist = resolve(ROOT, 'web', 'dist');
   if (existsSync(webDist)) {
-    await app.register(fastifyStatic, { root: webDist, prefix: '/', wildcard: false });
+    await app.register(fastifyStatic, { root: webDist, prefix: '/', wildcard: true });
     app.setNotFoundHandler((req, reply) => {
       if (req.raw.url.startsWith('/api/') || req.raw.url.startsWith('/files/')) return reply.status(404).send({ error: { code: 'NOT_FOUND', message: '接口不存在' } });
       return reply.sendFile('index.html');

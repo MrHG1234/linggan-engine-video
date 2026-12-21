@@ -31,7 +31,7 @@ export default function People2() {
         <div className="people2-list">
           {list.map((x) => { const vi = verifyInfo(x); return (
             <div key={x.id} className="people2-row">
-              <div className="avatar" style={{ width: 44, height: 44, overflow: 'hidden' }}>{x.images?.[0] ? <img src={x.images[0].url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : (x.name || '人')[0]}</div>
+              <div className="avatar" style={{ width: 44, height: 44, overflow: 'hidden' }}>{x.images?.[0] || x.cover ? <img src={x.images?.[0]?.url || x.cover} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : (x.name || '人')[0]}</div>
               <div className="grow" style={{ minWidth: 0 }}>
                 <div className="row" style={{ gap: 8 }}><b className="sm ellipsis">{x.name}</b>
                   {vi.ok ? <Tag tone="easy"><Check size={11} />已认证</Tag> : <Tag tone={vi.tone}>{vi.tag}</Tag>}

@@ -6,15 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pickBgm } from '../src/pipeline/compose.js';
 
-test('P0-5 换音乐：original 用原片伴奏；licensed / ambient 一律节奏相近；none 不放；upload 用客户上传的', () => {
+test('P0-5 换音乐：original 用原片伴奏；licensed / ambient 是客户明确选的节奏相近；none 不放；upload 用客户上传的', () => {
   const src = { bgmKey: 'k/bgm.m4a', storageKey: 'k/source.mp4' };
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src }), { kind: 'original', key: 'k/bgm.m4a' });
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'licensed' } }, src }), { kind: 'ambient' });
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'ambient' } }, src }), { kind: 'ambient' });
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'none' } }, src }), { kind: 'none' });
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'upload', assetId: 'ast_1' } }, src }), { kind: 'upload', assetId: 'ast_1' });
-  // 没有分出伴奏：original 也退回节奏相近
-  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src: { bgmKey: 'k/source.mp4', storageKey: 'k/source.mp4' } }), { kind: 'ambient' });
+  // D85：没有分出伴奏（有口播）→ 不再退回节奏相近，问客户
+  assert.equal(pickBgm({ opts: { bgm: { mode: 'original' } }, src: { bgmKey: 'k/source.mp4', storageKey: 'k/source.mp4' } }).kind, 'ask');
   // 没传 mode 时按原片伴奏走（默认口径不变）
   assert.deepEqual(pickBgm({ opts: {}, src }), { kind: 'original', key: 'k/bgm.m4a' });
 });
@@ -59,7 +59,7 @@ test('P0-4 @场景 单独存 sceneNote；删掉就没有；说一句累加不影
   await app.close();
 });
 
-test('P0-6 换音乐只允许已出片的作品；制作中被拒', async () => {
+test('P0-6（D85 改）制作中也能选音乐：只记下来、不排合成；已出片的换音乐 = 只换音乐重新合成', async () => {
   process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'lj-fix2-'));
   process.env.PROVIDER_MODE = 'mock';
   const { createApp } = await import('../src/app.js');
@@ -73,9 +73,13 @@ test('P0-6 换音乐只允许已出片的作品；制作中被拒', async () => 
   }
   const token = auth.createSession('acc_g');
   const call = (pid) => app.inject({ method: 'POST', url: `/api/projects/${pid}/bgm`, headers: { cookie: `lj_session=${token}` }, payload: { mode: 'licensed' } });
-  const bad = await call('prj_making');
-  assert.equal(bad.statusCode, 400, '制作中换音乐被拒');
-  assert.equal(db.get('SELECT state FROM projects WHERE id=?', 'prj_making').state, 'making', '状态不变');
+  const mk = await app.inject({ method: 'POST', url: '/api/projects/prj_making/bgm', headers: { cookie: `lj_session=${token}` }, payload: { mode: 'none' } });
+  assert.equal(mk.statusCode, 200, '制作中可以先选好音乐');
+  assert.equal(db.get('SELECT state FROM projects WHERE id=?', 'prj_making').state, 'making', '状态不变、不开始合成');
+  assert.equal(JSON.parse(db.get('SELECT settings FROM projects WHERE id=?', 'prj_making').settings).bgm.mode, 'none');
+  assert.equal(db.get("SELECT COUNT(*) n FROM jobs WHERE project_id='prj_making' AND type='finalize'").n, 0);
+  const noAsset = await app.inject({ method: 'POST', url: '/api/projects/prj_making/bgm', headers: { cookie: `lj_session=${token}` }, payload: { mode: 'upload' } });
+  assert.equal(noAsset.statusCode, 400, '选上传但没给音乐');
   const ok = await call('prj_done');
   assert.equal(ok.statusCode, 200, '已出片可以换音乐');
   assert.equal(db.get('SELECT state FROM projects WHERE id=?', 'prj_done').state, 'finalizing');
@@ -176,12 +180,41 @@ test('第三轮 A2 打包下载：中文/空格文件名能下、zip 结构能�
   assert.equal(res.statusCode, 200);
   assert.equal(res.headers['content-type'], 'application/zip');
   const { writeFileSync } = await import('node:fs');
-  const { execFileSync } = await import('node:child_process');
   const out = join(process.env.DATA_DIR, 'out.zip');
   writeFileSync(out, res.rawPayload);
-  let unzipOk = true;
-  try { execFileSync('unzip', ['-t', out]); } catch (e) { unzipOk = false; }
-  assert.equal(unzipOk, true, 'zip 能被 unzip -t 通过');
+  // 校验 zip 结构：Windows 上没有 unzip 命令，这里直接按 ZIP 规范逐条解析中央目录 + 核对 CRC。
+  // 覆盖的是「结构合法、文件名是 UTF-8、能解出原文」这三点，比外部命令更可移植。
+  const { crc32 } = await import('node:zlib');
+  const buf = res.rawPayload;
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocd > 0, 'zip 有中央目录结束记录');
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOff = buf.readUInt32LE(eocd + 16);
+  assert.equal(cdOff + cdSize, eocd, '中央目录位置与结束记录对得上');
+  let p = cdOff;
+  const names = [];
+  for (let i = 0; i < count; i++) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50, `第 ${i + 1} 条中央目录签名`);
+    const crc = buf.readUInt32LE(p + 16);
+    const size = buf.readUInt32LE(p + 24);
+    const nLen = buf.readUInt16LE(p + 28);
+    const eLen = buf.readUInt16LE(p + 30);
+    const cLen = buf.readUInt16LE(p + 32);
+    const localOff = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nLen).toString('utf8');
+    assert.ok(name.length > 0, '文件名不是空的');
+    assert.equal(buf.readUInt32LE(localOff), 0x04034b50, `${name} 的本地头签名`);
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtra = buf.readUInt16LE(localOff + 28);
+    const data = buf.subarray(localOff + 30 + lNameLen + lExtra, localOff + 30 + lNameLen + lExtra + size);
+    assert.equal(data.length, size, `${name} 的内容长度与声明一致`);
+    assert.equal(crc32(data) >>> 0, crc, `${name} 的 CRC 对得上`);
+    names.push(name);
+    p += 46 + nLen + eLen + cLen;
+  }
+  assert.ok(names.some((n) => n.endsWith('.mp4')), `zip 里有成品视频：${names.join(' / ')}`);
+  assert.ok(names.some((n) => n.includes('早八')), `中文文件名按 UTF-8 保留：${names.join(' / ')}`);
   // 超上限拒绝：把视频当作 201MB
   const big = Buffer.alloc(201 * 1024 * 1024);
   await providers.storage.put('acc/acc_k/proj/prj_k/big.mp4', big);

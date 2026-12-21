@@ -179,11 +179,11 @@ export function findHandler(S) {
             // 找到一条先显示一条：看过详情、时长合适、好替换的，先放进结果里（最后评审再定最终 5 条）
             const it = d && d.type !== 'image' ? { ...(st.candidates.find((x) => x.id === a.id) || {}), ...d } : null;
             // 客户已经在列表里点「用这条做」了：不再往结果里插新行（状态由 /use 收尾）
-            if (it && S.project(p.id).state === 'finding' && (!it.durationSec || it.durationSec <= 60) && heuristicSwap(it) >= SWAP_MIN) {
+            if (it && S.project(p.id).state === 'finding' && (!it.durationSec || it.durationSec <= 60) && heuristicSwap(it, { productCount: (p.mentions?.products || []).length }) >= SWAP_MIN) {
               const n = db.get("SELECT COUNT(*) n FROM benchmarks WHERE project_id=? AND status IN ('found','candidate')", p.id).n;
               if (n < FIND_TARGET) {
                 // 边找边出的这几条没有 AI 评语：按规则拼一句（不调 AI、不扣积分）
-                db.run(`INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,scores,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'found',?) ON CONFLICT(project_id,platform,item_id) DO NOTHING`, newId('bm'), p.id, acc, platform, it.id, withComments(it), n + 1, ruleReason(it, p), { swap: heuristicSwap(it) }, now());
+                db.run(`INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,scores,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'found',?) ON CONFLICT(project_id,platform,item_id) DO NOTHING`, newId('bm'), p.id, acc, platform, it.id, withComments(it), n + 1, ruleReason(it, p), { swap: heuristicSwap(it, { productCount: (p.mentions?.products || []).length }) }, now());
                 S.emit(acc, { type: 'project', projectId: p.id, fields: ['benchmarks'] });
               }
             }
@@ -251,6 +251,15 @@ export function findHandler(S) {
           db.run('INSERT OR REPLACE INTO benchmark_memory(account_id,platform,item_id,kind,title,created_at) VALUES(?,?,?,?,?,?)', acc, platform, it.id, 'shown', it.title || '', now());
         });
       });
+      // 落库后后台预取原视频 + 封面，列表/详情就能站内直接播放（不阻塞出列表，也不影响评语生成）
+      if (S.useRedfox?.(platform)) {
+        for (const it of top) {
+          try {
+            const row = db.get('SELECT id FROM benchmarks WHERE project_id=? AND platform=? AND item_id=?', p.id, platform, it.id);
+            if (row) S.flow?.prefetchBenchmark?.(p.id, row.id);
+          } catch (e) { ctx.warn(`排原视频预取失败（${it.id}）：${e.message}`); }
+        }
+      }
       let feedback = '';
       try { feedback = await S.llm(ctx, 'findFeedback', { industry: p.industry, goal: p.goal, brief: p.brief, picks: top, likeThreshold: parseLikeThreshold(p.brief) }, { json: false, model: S.cfg.llm.models.review }); } catch (_) {}
       // 等评语那几秒客户可能已经点了「用这条做」：只有还在找时才改回「等你挑」，别把客户弹回列表
@@ -294,6 +303,7 @@ async function review(S, ctx, p, st, opened, commented, call) {
     }
   }
   const finals = finalists.filter((c) => c.type !== 'image');
+  const swapOpts = { productCount: (S.project(p.id).mentions?.products || []).length };
   if (S.project(p.id).state === 'finding') S.setFindProgress(p.id, { status: 'reviewing', text: '正在为你挑最合适的几条' });
   try {
     const d = await S.llm(ctx, 'reviewFinal', { industry: p.industry, goal: p.goal, brief: p.brief, candidates: finals, likeThreshold, relaxed }, { model: S.cfg.llm.models.review });
@@ -305,21 +315,25 @@ async function review(S, ctx, p, st, opened, commented, call) {
       out.push({ ...c, reason: x.reason || '', hook_strength: x.hook_strength, replicability: x.replicability, structure_match: x.structure_match, suggested_type: x.suggested_type });
     }
     for (const c of finals) if (!seen.has(c.id)) out.push({ ...c, reason: '' });
-    return rankBySwap(out, textSwapScores(out), st);
+    return rankBySwap(out, textSwapScores(out, swapOpts), st, swapOpts);
   } catch (e) {
     ctx.warn(`精评失败，按点赞排序兜底：${e.message}`);
     const fallback = finals.map((c) => ({ ...c, reason: '高赞、时长合适' }));
-    return rankBySwap(fallback, textSwapScores(fallback), st);
+    return rankBySwap(fallback, textSwapScores(fallback, swapOpts), st, swapOpts);
   }
 }
 
-/** 好不好替换的代码兜底分（纯文本信号：时长 + 标题规则） */
-export function heuristicSwap(c) {
+/**
+ * 好不好替换的代码兜底分（纯文本信号：时长 + 标题规则）。
+ * 变装 / 换装视频要好几件产品：客户 @ 了 2 件以上时不扣分（还略加一点），只有 1 件时照旧扣分（2026-12-17）。
+ */
+export function heuristicSwap(c, { productCount = 0 } = {}) {
   let s = 0.6;
   const d = c.durationSec || 0;
   if (d && d <= 35) s += 0.15; else if (d && d <= 60) s += 0.05; else if (d > 60) s -= 0.3;
   const t = String(c.title || c.desc || '');
-  if (/合集|混剪|盘点|vlog|一家人|闺蜜|情侣|全家|特效|变装/i.test(t)) s -= 0.2;
+  if (/合集|混剪|盘点|vlog|一家人|闺蜜|情侣|全家|特效/i.test(t)) s -= 0.2;
+  else if (/变装|换装/.test(t)) s += productCount >= 2 ? 0.05 : -0.2;
   if (/教你|分享|推荐|测评|上手|实拍|讲|告诉你|千万别|怎么选/.test(t)) s += 0.1;
   return Math.max(0, Math.min(1, Math.round(s * 100) / 100));
 }
@@ -332,10 +346,10 @@ const round2 = (x) => Math.round(x * 100) / 100;
  * score = 有精评 replicability 时取 (代码兜底分 + replicability) / 2；没有就只用代码兜底分。
  * @returns {Map<string, {score: number, reason: string}>} id → 分（reason 统一为空）
  */
-export function textSwapScores(list) {
+export function textSwapScores(list, opts = {}) {
   const out = new Map();
   for (const c of list || []) {
-    const h = heuristicSwap(c);
+    const h = heuristicSwap(c, opts);
     const score = typeof c.replicability === 'number' ? round2((h + clamp01(c.replicability)) / 2) : h;
     out.set(c.id, { score, reason: '' });
   }
@@ -343,11 +357,11 @@ export function textSwapScores(list) {
 }
 
 /** 综合排序：精评名次 × 好替换分；难替换（<0.4）的在候选够用时排除 */
-export function rankBySwap(ordered, swap, st = {}) {
+export function rankBySwap(ordered, swap, st = {}, opts = {}) {
   const loopPicks = new Set((st.finalPicks || []).map((x) => x.id));
   const n = ordered.length || 1;
   const scored = ordered.map((c, r) => {
-    const sw = swap.get(c.id) || { score: heuristicSwap(c) };
+    const sw = swap.get(c.id) || { score: heuristicSwap(c, opts) };
     const v = 0.5 * (1 - r / n) + 0.4 * sw.score + (loopPicks.has(c.id) ? 0.1 : 0);
     return { ...c, swap_score: sw.score, swap_reason: sw.reason || '', swap_detail: {}, _v: v };
   }).sort((a, b) => b._v - a._v);

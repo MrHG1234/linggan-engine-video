@@ -10,11 +10,89 @@ export function portraitRow(S, id) {
 }
 
 /** 产品参考图（dataURL，图片可以 base64） */
-export async function productRefs(S, p, dir, max = 4) {
-  const ids = (p.product?.assetIds || []).slice(0, max);
+export async function productRefs(S, p, dir, max = 4, seg = null) {
+  const prods = seg ? segmentProducts(S, p, seg) : [p.product || {}];
+  // 一段里有好几件（快切变装）：每件最多 2 张，总数不超过 max；只有一件时和以前一样取满
+  const per = prods.length > 1 ? Math.max(1, Math.min(2, Math.floor(max / prods.length))) : max;
   const out = [];
-  for (const id of ids) { let a; try { a = S.asset(id, p.account_id); } catch { continue; } out.push({ url: await S.dataUrlOfKey(a.storage_key, dir), key: a.storage_key, label: `产品参考图${out.length + 1}` }); }
+  for (const [pi, pr] of prods.entries()) {
+    for (const id of (pr?.assetIds || []).slice(0, per)) {
+      if (out.length >= max) break;
+      let a; try { a = S.asset(id, p.account_id); } catch { continue; }
+      out.push({ url: await S.dataUrlOfKey(a.storage_key, dir), key: a.storage_key, label: `产品参考图${out.length + 1}`, productIdx: pi, productName: pr.name || '' });
+    }
+  }
   return out;
+}
+
+/** 客户选的背景参考图（settings.sceneRef）：本账号、没删的场景图才算；没选返回 null = 保留原视频背景 */
+export function sceneAsset(S, p) {
+  const id = p.settings?.sceneRef?.assetId;
+  if (!id) return null;
+  const a = S.db.get("SELECT id, name, storage_key FROM assets WHERE id=? AND account_id=? AND kind='scene' AND deleted_at IS NULL", id, p.account_id);
+  return a ? { assetId: a.id, name: a.name || '', key: a.storage_key } : null;
+}
+export async function sceneRef(S, p, dir) {
+  const a = sceneAsset(S, p);
+  if (!a) return null;
+  try { return { ...a, url: await S.dataUrlOfKey(a.key, dir), label: '背景参考图' }; } catch (_) { return null; }
+}
+
+const r2 = (x) => Math.round(Number(x) * 100) / 100;
+
+/**
+ * 变装视频：这一段里每个时间段穿哪件（时间相对这一段开头，秒）。
+ * 返回 null = 不是变装视频（或老数据），整段按主产品做；
+ * 否则 [{ look, start, end, product }]：product 是产品快照，null 表示这一套保持普通衣服（不展示客户产品）。
+ * 对位表里没写这一套、或绑定的产品已经删了 → 退回主产品（不悄悄变成普通衣服）。
+ */
+/** 口播作品（用自己的口播稿、人物照原片开口说）不按换装处理（2026-12-20：珠宝口播被误判成变装，检查按「18 秒切回日常装」判了不合格） */
+export function noLooks(S, p) {
+  return !p?.storyboard?.outfitWhole && !!(p?.storyboard?.timeline?.custom || (p?.mentions?.scripts || []).length);
+}
+export function lookPlanOf(S, p, seg) {
+  if (noLooks(S, p)) return null;
+  const spans = typeof seg?.look_spans === 'string' ? j(seg.look_spans, null) : seg?.look_spans;
+  const items = p.look_map?.items;
+  if (!Array.isArray(spans) || !spans.length || !items) return null;
+  const base = Number(seg.start) || 0;
+  const main = p.product?.productId || p.product?.assetIds?.length ? p.product : null;
+  return spans.map((x) => {
+    const b = items[x.look];
+    let product = main;
+    if (b?.kind === 'plain') product = null;
+    else if (b?.kind === 'product') product = S.productSnapshot(p.account_id, b.productId) || main;
+    return { look: x.look, start: r2(Math.max(0, x.start - base)), end: r2(Math.max(0, x.end - base)), product };
+  });
+}
+
+/** 这一段要用到的产品（按出场顺序去重）；不是变装视频就是主产品 */
+export function segmentProducts(S, p, seg) {
+  const plan = seg ? lookPlanOf(S, p, seg) : null;
+  if (!plan) return [p.product || {}];
+  const out = [];
+  for (const x of plan) if (x.product && !out.some((y) => y.productId === x.product.productId)) out.push(x.product);
+  return out;
+}
+
+/** 变装视频里客户绑定的所有产品名（按出场顺序）；不是变装视频返回 [] */
+export function lookedProductNames(S, p) {
+  const items = p.look_map?.items;
+  if (!p.storyboard?.looks?.detected || !items) return [];
+  const out = [];
+  for (const x of p.storyboard.looks.items) {
+    const b = items[x.id];
+    const snap = b?.kind === 'product' ? S.productSnapshot(p.account_id, b.productId) : null;
+    if (snap && !out.includes(snap.name)) out.push(snap.name);
+  }
+  return out;
+}
+
+/** 这一段的产品名（给提示词 / 检查用）：多件用「、」连起来；一件都没有（整段普通衣服）返回空串 */
+export function segmentProductName(S, p, seg) {
+  const plan = seg ? lookPlanOf(S, p, seg) : null;
+  if (!plan) return p.product?.name || '产品';
+  return segmentProducts(S, p, seg).map((x) => x.name).filter(Boolean).join('、');
 }
 
 /**
@@ -142,25 +220,46 @@ export function portraitHandler(S) {
 
 
 /**
- * 自拍视频（选填）：自动挑一段 3~8 秒当动作参考（默认取中间 6 秒），再抽一张清楚的正脸帧补进人物参考。
- * 不收费（本地处理）。真实效果更好的挑法（按嘴型/正脸打分）留待联调后再加。
+ * 说话视频（人物的「自拍视频」，2026-12-19 D95）：取中间 5 秒（多了剪掉）当模特参考（口播作品发给视频模型当 @视频2），
+ * 同一段的声音单独存一份（客户没选配音时当音色参考 @音频1），再抽一张正脸帧补进人物参考。不收费（本地处理）。
  */
+export const TALK_CLIP_SEC = 5;
 export async function prepareSelfie(S, assetId) {
-  const { cutSegment, extractFrame, probe } = await import('@lj/media');
+  const { cutSegment, extractFrame, probe, ffmpeg } = await import('@lj/media');
   const a = S.asset(assetId);
   const dir = S.tmpDir('selfie');
   try {
     const src = await S.localCopy(a.storage_key, dir);
-    const { duration } = await probe(src);
-    const len = Math.min(8, Math.max(3, Math.min(6, duration)));
+    const { duration, hasAudio } = await probe(src);
+    const len = Math.min(TALK_CLIP_SEC, duration);
     const start = Math.max(0, (duration - len) / 2);
     const clip = await cutSegment(src, start, start + len, `${dir}/clip.mp4`, { audio: true });
     const frame = await extractFrame(src, start + len / 2, `${dir}/face.jpg`, { width: 1080 });
     const base = a.storage_key.replace(/\.[^.]+$/, '');
     await S.putFile(`${base}_clip.mp4`, clip);
     await S.putFile(`${base}_face.jpg`, frame);
-    S.db.run('UPDATE assets SET meta=? WHERE id=?', { ...a.meta, clipKey: `${base}_clip.mp4`, frameKey: `${base}_face.jpg`, clipStart: start, clipLen: len }, a.id);
+    let voiceKey = null;
+    if (hasAudio !== false) {
+      try {
+        // 响度拉到正常口播的水平（手机自拍常常偏小声），单声道 mp3
+        await ffmpeg(['-ss', start.toFixed(3), '-i', src, '-t', len.toFixed(3), '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k', `${dir}/voice.mp3`]);
+        voiceKey = `${base}_voice.mp3`;
+        await S.putFile(voiceKey, `${dir}/voice.mp3`);
+      } catch (_) { voiceKey = null; }
+    }
+    S.db.run('UPDATE assets SET meta=? WHERE id=?', { ...a.meta, clipKey: `${base}_clip.mp4`, frameKey: `${base}_face.jpg`, voiceKey, clipStart: start, clipLen: len, talkV: 2 }, a.id);
   } finally { S.rmTmp(dir); }
+}
+
+/**
+ * 人物的说话视频（D95）：{ clipKey, voiceKey, frameKey }；没有返回 null。老数据（取的是 6 秒、没存声音）用之前重新处理一次。
+ */
+export async function talkRefOf(S, pr) {
+  const vid = pr?.id ? S.db.get('SELECT video_asset_id v FROM portraits WHERE id=?', pr.id)?.v : null;
+  if (!vid) return null;
+  let a; try { a = S.asset(vid); } catch { return null; }
+  if (!a.meta?.clipKey || a.meta?.talkV !== 2) { await prepareSelfie(S, vid); a = S.asset(vid); }
+  return a.meta?.clipKey ? { assetId: vid, clipKey: a.meta.clipKey, voiceKey: a.meta.voiceKey || null, frameKey: a.meta.frameKey || null } : null;
 }
 
 /** 声音复刻：一次性费用按「成本×2」扣；复刻好后 @ 的「声音」分栏里就有「XX的声音」 */

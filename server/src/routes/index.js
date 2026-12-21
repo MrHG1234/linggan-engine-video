@@ -1,9 +1,17 @@
 // 全部 HTTP 路由。
 import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { id as newId, now, j } from '../db/index.js';
 import { assertNotFinalizingIn } from './works.js';
 
 /** M2：合成选项只认 subtitles（布尔）与 bgm（mode 限枚举）；label / aiLabel 等一律丢 */
+/** 这条作品合成时会用什么音乐（和 compose 同一套规则；没看完原片时返回 null） */
+function musicPlan(p, opts = {}) {
+  if (!p?.storyboard?.source) return null;
+  return pickBgm({ opts: { bgm: p.settings?.bgm || { mode: 'original' }, ...opts }, src: p.storyboard.source, hasSpeech: narrationOf(p.storyboard).present, modelAudio: !!p.storyboard?.timeline?.custom && p.settings?.speechMode !== 'tts' });
+}
+
 function pickComposeOptions(raw = {}) {
   const out = {};
   if (raw?.subtitles !== undefined) out.subtitles = !!raw.subtitles;
@@ -17,14 +25,17 @@ import { publicAccount } from '../auth/index.js';
 import { validVoiceId } from '../services.js';
 import { publicJob, publicInteraction, customerJob } from '../services.js';
 import { configSummary } from '../config.js';
-import { AppError, ERR, GOALS, GOAL_KEYS, INDUSTRIES, PLATFORMS, goalOf } from '@lj/shared';
-import { latestScript } from '../pipeline/script.js';
+import { AppError, ERR, GOALS, GOAL_KEYS, INDUSTRIES, PLATFORMS, goalOf, outfitHint, splitScript, estimateSec, planTimeline, TIMING } from '@lj/shared';
+import { latestScript, narrationOf } from '../pipeline/script.js';
+import { pickBgm, bgmAskText } from '../pipeline/compose.js';
 import { segRow, candRows, setSeg, segVoiceHash } from '../pipeline/render.js';
 import { scrub, customerError } from '../customer-text.js';
 import { registerWorkRoutes, segmentStatus, workStatus, failedOf } from './works.js';
 import { assetTips, personTips } from '../material-tips.js';
-import { portraitRow, prepareSelfie } from '../pipeline/assets.js';
+import { portraitRow, prepareSelfie, sceneAsset, noLooks } from '../pipeline/assets.js';
+import { customScriptOf, textModeOf, speechByModel } from '../pipeline/timeline.js';
 import { JOB_LABELS } from '../pipeline/index.js';
+import { stylingView } from '../pipeline/outfit-whole.js';
 import { mimeOf } from '../providers/storage/index.js';
 
 const COOKIE = 'lj_session';
@@ -195,7 +206,7 @@ export function registerRoutes(app) {
     // 产品只收本账号的素材（和 PUT /product 同一口径）
     const bp = b.product && typeof b.product === 'object' ? b.product : {};
     const product = { name: String(bp.name || '').slice(0, 40), sellingPoints: String(bp.sellingPoints || '').slice(0, 500), immutable: bp.immutable && typeof bp.immutable === 'object' ? bp.immutable : {}, assetIds: (Array.isArray(bp.assetIds) ? bp.assetIds : []).filter((id) => { try { S.asset(id, a.id); return true; } catch { return false; } }).slice(0, 8) };
-    db.run('INSERT INTO projects(id,account_id,name,industry,goal,brief,platform,stage,auto_mode,settings,product,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', pid, a.id, name, b.industry, b.goal, b.brief || '', b.platform || 'douyin', 'keywords', b.autoMode === false ? 0 : 1, { bgm: { mode: 'ambient' }, subtitles: true }, b.product ? product : {}, now(), now());
+    db.run('INSERT INTO projects(id,account_id,name,industry,goal,brief,platform,stage,auto_mode,settings,product,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', pid, a.id, name, b.industry, b.goal, b.brief || '', b.platform || 'douyin', 'keywords', b.autoMode === false ? 0 : 1, { bgm: { mode: 'original' }, subtitles: true }, b.product ? product : {}, now(), now());
     if (b.startKeywords !== false) S.flow.keywords(pid);
     return { project: await projectView(S, pid) };
   });
@@ -393,7 +404,7 @@ export function registerRoutes(app) {
     assertNotFinalizingIn(S, bad, p);
     const seg = ownSeg(req, p);
     readyForPreview(p);
-    setSeg(S, seg.id, { extra_prompt: String(req.body?.extraPrompt || '').slice(0, 300) || null, status: 'rendering', approved: 0, final_status: null, final_candidate_id: null });
+    setSeg(S, seg.id, { extra_prompt: String(req.body?.extraPrompt || '').slice(0, 300) || null, status: 'rendering', redo: 1, approved: 0, final_status: null, final_candidate_id: null });
     const prev = seg.idx > 0 ? db.get('SELECT c.last_frame_key k FROM segments s JOIN candidates c ON c.id=s.chosen_candidate_id WHERE s.project_id=? AND s.idx=?', p.id, seg.idx - 1)?.k : null;
     return { job: customerJob(S.flow.rerenderSegment(p.id, seg.id, { relayKey: cfg.video.relay ? prev : null })) };
   });
@@ -404,10 +415,14 @@ export function registerRoutes(app) {
     if (!segs.length) throw bad('还没有开始做');
     const pending = segs.filter((x) => x.status !== 'preview_ready');
     if (pending.length) throw bad(`第 ${pending.map((x) => x.idx + 1).join('、')} 段还没好`);
+    // D85：音乐要客户决定的（原片音乐分不干净 / 选了上传还没传）先拦下来，不开始合成
+    const opts = pickComposeOptions(req.body?.options);
+    const plan = musicPlan(p, opts);
+    if (plan?.kind === 'ask') throw Object.assign(new AppError(ERR.BAD_INPUT, bgmAskText(plan)), { statusCode: 409, needMusic: true });
     const sc = latestScript(S, p.id);
     if (sc?.lines?.some((l, i) => l.text && !sc.voice?.lines?.some((v) => v.index === i && v.hash === voiceHashOf(l.text, sc.voice)))) S.flow.voice(p.id, { quiet: true });
     S.updateProject(p.id, { state: 'finalizing' });
-    return { job: customerJob(S.flow.finalize(p.id, { options: pickComposeOptions(req.body?.options) })) };
+    return { job: customerJob(S.flow.finalize(p.id, { options: opts })) };
   });
 
 
@@ -475,6 +490,7 @@ export function registerRoutes(app) {
     const parts = req.parts();
     const fields = {};
     const saved = [];
+    const consentIds = [];
     const tips = {};
     for await (const part of parts) {
       if (part.type === 'field') { fields[part.fieldname] = part.value; continue; }
@@ -485,12 +501,20 @@ export function registerRoutes(app) {
       const isAudio = /^audio\//.test(part.mimetype) || /\.(wav|mp3|m4a|aac|webm|ogg)$/i.test(part.filename);
       const isVideo = /^video\//.test(part.mimetype);
       const isImage = /^image\/(jpeg|png|webp)$/.test(part.mimetype);
-      const okMime = { voice: isAudio, audio: isAudio, bgm: isAudio, selfie: isVideo, material: isImage || isVideo }[kind] ?? isImage;
-      if (!okMime) { await part.toBuffer(); throw bad({ voice: '声音支持 WAV / MP3 / M4A', selfie: '自拍视频支持 MP4 / MOV', material: '素材支持图片或视频' }[kind] || '图片支持 JPG / PNG'); }
+      // 产品可以传视频（D97）：视频本身存成 product_video，系统从里面截几张不同角度的产品图，返回的是这些图
+      const okMime = { voice: isAudio, audio: isAudio, bgm: isAudio, selfie: isVideo, material: isImage || isVideo, product: isImage || isVideo }[kind] ?? isImage;
+      if (!okMime) { await part.toBuffer(); throw bad({ voice: '声音支持 WAV / MP3 / M4A', selfie: '自拍视频支持 MP4 / MOV', material: '素材支持图片或视频', product: '产品支持图片（JPG / PNG）或视频（MP4 / MOV）' }[kind] || '图片支持 JPG / PNG'); }
       const buf = await part.toBuffer();
       if (buf.length > 600 * 1024 * 1024) throw bad('文件太大了');
       const aid = newId('ast');
       const ext = (part.filename.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) || 'bin';
+      if (kind === 'product' && isVideo) {
+        const frames = await productVideoFrames(S, { accountId: a.id, aid, ext, buf, mime: part.mimetype, name: fields.name || part.filename });
+        frames.ids.forEach((id) => saved.push(id));
+        if (frames.ids.length) tips[frames.ids[0]] = frames.tips;
+        consentIds.push(aid);
+        continue;
+      }
       const key = `acc/${a.id}/assets/${kind}/${aid}.${ext}`;
       await S.storage.put(key, buf, { contentType: part.mimetype });
       let check = { tips: [], info: null };
@@ -499,7 +523,7 @@ export function registerRoutes(app) {
       if (check.tips.length) tips[aid] = check.tips;
       saved.push(aid);
     }
-    if (saved.length) recordConsent(db, req, a.id, fields.kind === 'voice' ? 'voice' : 'rights', fields.kind === 'voice' ? VOICE_RIGHTS_TEXT : RIGHTS_TEXT, saved.join(','));
+    if (saved.length || consentIds.length) recordConsent(db, req, a.id, fields.kind === 'voice' ? 'voice' : 'rights', fields.kind === 'voice' ? VOICE_RIGHTS_TEXT : RIGHTS_TEXT, [...consentIds, ...saved].join(','));
     return { assets: await Promise.all(saved.map((id) => assetView(S, S.asset(id)))), tips };
   });
   app.get('/api/assets', async (req) => {
@@ -519,7 +543,8 @@ export function registerRoutes(app) {
     const b = req.body || {};
     const kind = b.kind === 'virtual' ? 'virtual' : 'real';
     const assetIds = (b.assetIds || []).filter((id) => { try { return S.asset(id, a.id).kind === 'person'; } catch { return false; } });
-    if (!assetIds.length) throw bad('请先上传人物照片（3~4 张）');
+    // 照片和说话视频至少有一样（D95：只传一段说话视频也能当模特）
+    if (!assetIds.length && !b.videoAssetId) throw bad('请先上传人物照片（3~4 张）或一段说话视频');
     if (kind === 'real' && !b.consent) throw bad('请先阅读并同意肖像使用授权书');
     if (kind === 'virtual' && !b.aigcDeclared) throw bad('请确认这是 AI 生成/虚拟人像，不是真人照片');
     const consentId = kind === 'real' ? recordConsent(db, req, a.id, 'portrait', PORTRAIT_CONSENT_TEXT, b.name, b.signerName) : recordConsent(db, req, a.id, 'virtual_portrait', '我确认该人像为 AI 生成/虚拟形象，不对应任何真实自然人。', b.name);
@@ -829,8 +854,13 @@ async function portraitView(S, id) {
   for (const aid of pr.asset_ids) { try { const a = S.asset(aid); imgs.push({ id: aid, url: await S.url(a.storage_key) }); } catch (_) {} }
   const r = S.db.get('SELECT video_asset_id, voice_asset_id, voice_status FROM portraits WHERE id=?', pr.id);
   const media = async (id) => { if (!id) return null; try { const x = S.asset(id); return { id, url: await S.url(x.storage_key), duration: x.meta?.duration || null }; } catch { return null; } };
-  return { id: pr.id, kind: pr.kind, name: pr.name, status: pr.status, verified: pr.status === 'active', images: imgs, verifyUrl: pr.liveness_url, error: scrub(pr.error), createdAt: pr.created_at,
-    video: await media(r?.video_asset_id), voice: await media(r?.voice_asset_id), voiceStatus: r?.voice_status || null, voiceId: r?.voice_status === 'ready' ? `clone:${pr.id}` : null };
+  // 封面（D96）：有照片用第一张；只传了说话视频就用视频里截的正脸
+  let cover = imgs[0]?.url || null;
+  if (!cover && r?.video_asset_id) { try { const fk = S.asset(r.video_asset_id).meta?.frameKey; if (fk) cover = await S.url(fk); } catch (_) {} }
+  return { id: pr.id, kind: pr.kind, name: pr.name, status: pr.status, verified: pr.status === 'active', images: imgs, cover, verifyUrl: pr.liveness_url, error: scrub(pr.error), createdAt: pr.created_at,
+    video: await media(r?.video_asset_id), voice: await media(r?.voice_asset_id), voiceStatus: r?.voice_status || null,
+    // 声音：复刻好的优先；没有复刻、有说话视频 → 用视频里的声音（Seed-Audio 照着念）
+    voiceId: r?.voice_status === 'ready' ? `clone:${pr.id}` : r?.video_asset_id ? `talk:${pr.id}` : null };
 }
 
 /** 作品缩略图：优先成片的封面，其次确认页存下来的封面；外链一律不用（跨域 / 防盗链会裂图） */
@@ -867,6 +897,83 @@ export function candTip(qc, score, passScore = 0.75) {
 }
 
 /** 前端所需的完整项目状态（含签名 URL）；只出现积分与客户能看懂的词 */
+/**
+ * 变装视频（2026-12-17）：原片换了几套衣服、每套现在穿哪件。不是变装视频返回 null。
+ * need = 要穿客户产品的套数（变装前那套不算）；have = 一句话里 @ 的、还能用的产品数。
+ */
+async function looksView(S, p, u) {
+  const looks = p.storyboard?.looks;
+  if (!looks?.detected) return null;
+  const map = p.look_map?.items || {};
+  // 还没对好时给个建议（按 @ 的顺序；变装前那套建议普通衣服），制作页的下拉框先按它填好，客户只补缺的
+  const prods = S.mentionedProducts(p);
+  const suggest = {};
+  if (!p.look_map?.confirmedAt) {
+    let k = 0;
+    const need = looks.items.filter((x) => x.role !== '变装前').length;
+    for (const x of looks.items) {
+      if (x.role === '变装前' && prods.length <= need) { suggest[x.id] = 'plain'; continue; }
+      suggest[x.id] = prods[k]?.productId || null;
+      k++;
+    }
+  }
+  const coverOf = async (snap) => { const aid = snap?.assetIds?.[0]; if (!aid) return null; try { return await u(S.asset(aid, p.account_id).storage_key); } catch { return null; } };
+  const items = await Promise.all(looks.items.map(async (x) => {
+    const b = map[x.id];
+    const snap = b?.kind === 'product' ? S.productSnapshot(p.account_id, b.productId) : null;
+    return {
+      id: x.id, desc: scrub(x.desc) || `第 ${x.id} 套`, role: x.role, ranges: x.ranges, approx: !!x.approx, seconds: x.seconds,
+      thumbUrl: await u(x.thumbKey),
+      binding: b?.kind === 'plain' ? { kind: 'plain' } : snap ? { kind: 'product', productId: snap.productId, name: snap.name, coverUrl: await coverOf(snap) } : null,
+      suggest: suggest[x.id] || null,
+    };
+  }));
+  return {
+    kind: looks.kind, need: looks.items.filter((x) => x.role !== '变装前').length, have: S.mentionedProducts(p).length,
+    waiting: !!p.settings.needLooks, confirmed: !!p.look_map?.confirmedAt, locked: !!p.look_map?.lockedAt, source: p.look_map?.source || null,
+    sameAll: (() => { const ps = Object.values(map).filter((x) => x.kind === 'product').map((x) => x.productId); return ps.length > 1 && new Set(ps).size === 1; })(),
+    items,
+  };
+}
+
+/**
+ * 口播长度适配（2026-12-17）：客户 @ 了自己的口播稿时，告诉他成片会多长、要截还是要续拍。
+ * 看原视频之前按 5 字/秒和抖音给的时长估；看完按句级截点；配音好了按真实时长。没有 @文案 返回 null。
+ */
+function scriptPlanView(S, p) {
+  const cs = customScriptOf(S, p);
+  const sb = p.storyboard;
+  if (!cs && !sb?.timeline?.custom) return null;
+  const text = cs?.text || '';
+  const lines = splitScript(text);
+  const est = estimateSec(lines);
+  const bm = p.selected_benchmark_id && S.db.get('SELECT item FROM benchmarks WHERE id=?', p.selected_benchmark_id);
+  const origSec = Number(sb?.source?.durationSec) || Number(j(bm?.item, {})?.durationSec) || 0;
+  const plan = sb?.timeline || (origSec ? planTimeline({ total: origSec, speechEnd: 0.5 + est, allowCut: true, margin: TIMING.cutMargin }) : null);
+  const f = sb?.timeline?.final;
+  const tailSec = f ? f.tailSec : plan?.mode === 'extend' ? plan.extendSec : 0;
+  return {
+    name: cs?.name || '', chars: lines.join('').length, estSec: est, origSec,
+    mode: f ? (f.tailSec ? 'extend' : plan?.mode === 'cut' || f.outLen < origSec - TIMING.keepTol ? 'cut' : 'keep') : plan?.mode || 'keep',
+    outSec: f ? f.outLen : plan ? (plan.mode === 'cut' ? plan.cutAt : plan.mode === 'extend' ? plan.need : origSec) : null,
+    cutAt: plan?.mode === 'cut' ? plan.cutAt : null, tailSec,
+    basis: f ? 'voice' : sb?.timeline ? 'analysis' : 'estimate',
+    overSec: f?.overSec || Math.max(0, tailSec - TIMING.tailMaxSec),
+    warn: (f?.overSec > 0 || tailSec > TIMING.tailMaxSec) ? 'max' : tailSec > TIMING.tailWarnSec ? 'long' : (f?.outLen || plan?.need || 99) < 6 ? 'short' : null,
+  };
+}
+
+/** 段卡上的角标：这一段穿的是第几套（不是变装视频返回 []） */
+function segLooksView(S, p, s) {
+  if (!p.storyboard?.looks?.detected || !Array.isArray(s.look_spans)) return [];
+  if (noLooks(S, p)) return [];
+  return [...new Set(s.look_spans.map((x) => x.look))].map((id) => {
+    const b = p.look_map?.items?.[id];
+    const snap = b?.kind === 'product' ? S.productSnapshot(p.account_id, b.productId) : null;
+    return { id, label: `第 ${id} 套`, name: b?.kind === 'plain' ? '普通衣服' : snap?.name || '' };
+  });
+}
+
 export async function projectView(S, pid) {
   const { db, billing } = S;
   const p = S.project(pid);
@@ -874,19 +981,23 @@ export async function projectView(S, pid) {
   // 对标卡片只给：封面、点赞、时长、「好上手 / 稍复杂」（不给数字分数）；作者、评论 / 收藏、发布时间、音乐按已存的对标数据透出
   const benchmarks = await Promise.all(db.all("SELECT * FROM benchmarks WHERE project_id=? ORDER BY CASE status WHEN 'selected' THEN 0 ELSE 1 END, rank", pid).map(async (b) => {
     const sc = j(b.scores, {}); const it = j(b.item, {}); const sw = sc.swap ?? sc.replicability ?? 0.6;
-    // 原视频存没存好（2026-12-09 决定 4）：none / downloading / ready / failed
-    const sv = it.saved || null;
+    // 原视频存没存好（2026-12-09 决定 4）：none / downloading / ready / failed；手动上传的对标本身已在存储里，直接算 ready
+    const sv = it.saved?.key ? it.saved : it.sourceKey ? { key: it.sourceKey, coverKey: it.saved?.coverKey || null } : (it.saved || null);
     const saved = { status: sv?.key ? 'ready' : sv?.failed ? 'failed' : sv?.downloading ? 'downloading' : 'none', url: null, coverUrl: null };
     if (saved.status === 'ready') { try { saved.url = await S.url(sv.key); } catch (_) { saved.status = 'none'; } }
     if (saved.status === 'ready' && sv.coverKey) { try { saved.coverUrl = await S.url(sv.coverKey); } catch (_) {} }
     const comments = Array.isArray(it.commentSample) ? it.commentSample.slice(0, 3) : [];
-    return { id: b.id, rank: b.rank, status: b.status, label: sw >= 0.6 ? '好上手' : '稍复杂', reason: scrub(b.reason), saved,
+    return { id: b.id, rank: b.rank, status: b.status, label: sw >= 0.6 ? '好上手' : '稍复杂', reason: scrub(b.reason), saved, outfitHint: outfitHint(it).likely,
       item: { id: it.id, title: it.title || it.desc || '', cover: it.cover, durationSec: it.durationSec, stats: { likes: it.stats?.likes, comments: it.stats?.comments, collects: it.stats?.collects }, author: { nickname: it.author?.nickname || null, followers: it.author?.followers ?? null, avatar: it.author?.avatar || null }, createTime: it.createTime || null, music: it.music?.title ? { title: it.music.title } : null, commentSample: comments, url: it.url } };
   }));
   let storyboard = null;
   if (p.storyboard) {
     const sb = p.storyboard;
-    storyboard = { source: { durationSec: sb.source.durationSec, width: sb.source.width, height: sb.source.height, hasAudio: sb.source.hasAudio, url: await u(sb.source.storageKey), cover: await u(sb.source.coverKey) }, transcript: { sentences: sb.transcript?.sentences || [] }, analysis: sb.analysis,
+    storyboard = { source: { durationSec: sb.source.durationSec, width: sb.source.width, height: sb.source.height, hasAudio: sb.source.hasAudio, url: await u(sb.source.storageKey), cover: await u(sb.source.coverKey) }, transcript: { sentences: sb.transcript?.sentences || [] },
+    // 有没有人讲话（只有背景音乐的视频为 false）：前端据此不显示「待配音 / 检查配音」。
+    // 旧项目还没有这个字段，按当时的 transcript 现算一次，跟写文案 / 配音用的是同一个判定。
+    narration: (() => { const n = narrationOf(sb); return { present: !!n.present, reason: scrub(n.reason) || '' }; })(),
+      analysis: sb.analysis,
       shots: await Promise.all(sb.shots.map(async (s) => ({ index: s.index, start: s.start, end: s.end, duration: s.duration, speech: s.speech, vision: s.vision ? { ...s.vision, risk: scrub(s.vision.risk) } : null, keyframeUrls: { first: await u(s.keyframes?.first), mid: await u(s.keyframes?.mid), last: await u(s.keyframes?.last) } }))) };
   }
   const sc = latestScript(S, pid);
@@ -898,14 +1009,20 @@ export async function projectView(S, pid) {
     const fin = finals.find((c) => c.id === s.final_candidate_id);
     const chosen = all.find((c) => c.id === s.chosen_candidate_id);
     return {
-      id: s.id, index: s.idx, start: s.start, end: s.end, duration: s.duration, shotIndexes: s.shot_indexes, status: s.status, approved: !!s.approved, view: segmentStatus(s),
+      id: s.id, index: s.idx, start: s.start, end: s.end, duration: s.duration, shotIndexes: s.shot_indexes, status: s.status, approved: !!s.approved,
+      view: segmentStatus({ ...s, queued: s.status === 'pending' && !!db.get("SELECT 1 x FROM jobs WHERE project_id=? AND type='render_segment' AND status IN ('queued','running','waiting') AND payload LIKE ? LIMIT 1", pid, `%${s.id}%`) }),
+      part: scrub(s.part) || '', purpose: scrub(s.purpose) || '',
+      looks: segLooksView(S, p, s),
+      kind: s.kind || 'copy',
       finalStatus: s.final_status, chosenId: s.chosen_candidate_id, extraPrompt: s.extra_prompt, error: customerError(null, s.error),
       refunded: Math.round(db.get("SELECT COALESCE(SUM(refunded_credits),0) c FROM cost_ledger WHERE project_id=? AND label LIKE ?", pid, `%第 ${s.idx + 1} 段%`).c), plan: s.contract ? scrub(s.contract.change) : '',
       voiceStale: !!(chosen && chosen.voice_hash && chosen.voice_hash !== segVoiceHash(sc, s)),
       clipUrl: await u(s.clip_key), previews, final: fin ? await candView(u, fin, S.cfg.qc?.passScore) : null, finalRendering: finals.some((c) => ['queued', 'running'].includes(c.status)),
     };
   }));
-  const renders = await Promise.all(db.all('SELECT * FROM renders WHERE project_id=? ORDER BY version DESC', pid).map(async (r) => ({ id: r.id, version: r.version, status: r.status, duration: r.duration, error: customerError(null, r.error), aigcId: j(r.aigc)?.ProduceID || null, bgmUsed: j(r.options, {})?.bgmUsed || null, createdAt: r.created_at, videoUrl: await u(r.video_key), downloadUrl: r.video_key ? `${await u(r.video_key)}&download=1` : null, srtUrl: r.srt_key ? `${await u(r.srt_key)}&download=1` : null, scriptUrl: r.script_key ? `${await u(r.script_key)}&download=1` : null, coverUrl: await u(r.cover_key) })));
+  const renders = await Promise.all(db.all('SELECT * FROM renders WHERE project_id=? ORDER BY version DESC', pid).map(async (r) => ({ id: r.id, version: r.version, status: r.status, duration: r.duration, error: customerError(null, r.error), aigcId: j(r.aigc)?.ProduceID || null, bgmUsed: j(r.options, {})?.bgmUsed || null, createdAt: r.created_at, videoUrl: await u(r.video_key), downloadUrl: r.video_key ? `${await u(r.video_key)}&download=1` : null, srtUrl: r.srt_key ? `${await u(r.srt_key)}&download=1` : null, scriptUrl: r.script_key ? `${await u(r.script_key)}&download=1` : null, coverUrl: await u(r.cover_key),
+    // D98 无字版（口播作品：模型生成的画面不带字，系统加字烧成成片；无字版另外给）+ 字幕花字计划（剪映工程用）
+    cleanUrl: j(r.options, {})?.cleanKey ? `/api/projects/${pid}/renders/${r.id}/clean.mp4` : null, hasPlan: !!j(r.options, {})?.planKey })));
   const productAssets = await Promise.all((p.product?.assetIds || []).map(async (id) => { try { const a = S.asset(id, p.account_id); return { id, url: await u(a.storage_key), name: a.name, angle: a.meta?.angle }; } catch { return null; } }));
   const jobs = db.all("SELECT * FROM jobs WHERE project_id=? AND (status IN ('queued','running','waiting') OR (finished_at>? )) ORDER BY created_at DESC LIMIT 40", pid, now() - 3600e3).map((x) => ({ ...customerJob(x), label: JOB_LABELS[x.type] }));
   const person = p.person?.portraitId ? await portraitView(S, p.person.portraitId) : null;
@@ -917,9 +1034,61 @@ export async function projectView(S, pid) {
     findProgress: fp ? { status: fp.status, text: scrub(fp.text), picked: fp.picked || 0, target: fp.target || 5, seen: fp.seen || 0, jobId: fp.jobId, updatedAt: fp.updatedAt, autoContinue: fp.autoContinue, risk: fp.risk ? { ...fp.risk, reason: scrub(fp.risk.reason) } : null } : null, findFeedback: scrub(p.find_feedback), settings: { bgm: p.settings.bgm, subtitles: p.settings.subtitles, voiceId: p.settings.voiceId, voiceSpeed: p.settings.voiceSpeed, extraAll: p.settings.extraAll },
     benchmarks, selectedBenchmarkId: p.selected_benchmark_id, storyboard,
     product: { ...p.product, assets: productAssets.filter(Boolean) }, person,
+    looks: await looksView(S, p, u),
+    styling: await stylingView(S, p, u),
+    scriptPlan: scriptPlanView(S, p),
+    textMode: textModeOf(S, p),
+    // 背景参考图（没选 = 保留原视频背景）；人物见上面的 person（没选 = 保留原视频里的人）
+    sceneKeep: !!p.settings.sceneKeep && !sceneAsset(S, p),
+    sceneRef: await (async () => { const a = sceneAsset(S, p); return a ? { assetId: a.assetId, name: a.name, url: await u(a.key), source: p.settings.sceneRef?.source || null } : null; })(),
     lookbook: p.lookbook?.key ? { status: p.lookbook.status, version: p.lookbook.version, hasProduct: p.lookbook.hasProduct, url: await u(p.lookbook.key) } : p.lookbook ? { status: p.lookbook.status } : null,
     segments, script: sc ? { id: sc.id, version: sc.version, lines: sc.lines.map((l, i) => ({ ...l, pendingVoice: !!(l.text && !sc.voice?.lines?.some((v) => v.index === i && v.hash === voiceHashOf(l.text, sc.voice))) })), title: sc.title, hashtags: sc.hashtags, fogg: sc.fogg, checks: { problems: (sc.checks?.problems || []).map((x) => ({ ...x, text: scrub(x.text) })), note: sc.checks?.note }, voiceStale: sc.lines.some((l, i) => l.text && !sc.voice?.lines?.some((v) => v.index === i && v.hash === voiceHashOf(l.text, sc.voice))), voice: sc.voice ? { voiceId: sc.voice.voiceId, speed: sc.voice.speed, at: sc.voice.at, lines: await Promise.all(sc.voice.lines.map(async (v) => ({ index: v.index, start: v.start, duration: v.duration, hash: v.hash, url: await u(v.key) }))) } : null } : null,
-    voiceName: (() => { const v = p.settings.voiceId || S.providers.tts.voices?.[0]?.id; if (String(v).startsWith('clone:')) return `${db.get('SELECT name FROM portraits WHERE id=?', v.slice(6))?.name || ''}的声音`; return (S.providers.tts.voices || []).find((x) => x.id === v)?.name || ''; })(), voiceSpeed: p.settings.voiceSpeed || 1,
+    voiceName: (() => { const v = p.settings.voiceId || S.providers.tts.voices?.[0]?.id; if (String(v).startsWith('clone:')) return `${db.get('SELECT name FROM portraits WHERE id=?', v.slice(6))?.name || ''}的声音`; if (String(v).startsWith('talk:')) { const n = db.get('SELECT name FROM portraits WHERE id=?', v.slice(5))?.name || ''; return `${n}的声音${/说话视频/.test(n) ? '' : '（说话视频）'}`; } return (S.providers.tts.voices || []).find((x) => x.id === v)?.name || ''; })(), voiceSpeed: p.settings.voiceSpeed || 1,
+    // 口播作品人物自己开口说（不对口型）：配音块上的标签跟着变
+    speechByModel: speechByModel(S, p),
+    // D85：音乐现在是什么情况（制作页据此显示「要你选一下」和选项）
+    music: (() => {
+      const plan = musicPlan(p);
+      const bg = p.settings.bgm || { mode: 'original' };
+      let assetName = null;
+      if (bg.assetId) { try { assetName = S.asset(bg.assetId, p.account_id).name; } catch (_) {} }
+      return { mode: bg.mode || 'original', acceptResidue: !!bg.acceptResidue, assetId: bg.assetId || null, assetName, plan: plan?.kind || null, whole: !!plan?.whole, residue: !!plan?.residue, canAccept: !!plan?.canAccept, askText: plan?.kind === 'ask' ? bgmAskText(plan) : '' };
+    })(),
     renders: renders.map((r) => ({ ...r, localSaved: !!db.get('SELECT local_path FROM renders WHERE id=?', r.id)?.local_path })), jobs, credits: billing.projectCredit(pid), createdAt: p.created_at, updatedAt: p.updated_at,
   };
+}
+
+/**
+ * 产品视频（D97）：视频存成 product_video 素材；从里面挑几张清楚、角度不同的画面存成普通产品图（meta.fromVideo 记来源）。
+ * 生成时产品还是按产品图参考（和以前一样稳），只是多角度的图不用客户自己一张张拍。
+ */
+export async function productVideoFrames(S, { accountId, aid, ext, buf, mime, name }) {
+  const { pickFrames, probe } = await import('@lj/media');
+  const key = `acc/${accountId}/assets/product_video/${aid}.${ext}`;
+  await S.storage.put(key, buf, { contentType: mime });
+  const dir = S.tmpDir('pvideo');
+  try {
+    const src = join(dir, `src.${ext}`);
+    writeFileSync(src, buf);
+    let info = null;
+    try { info = await probe(src); } catch (_) {}
+    S.db.run('INSERT INTO assets(id,account_id,kind,name,storage_key,mime,width,height,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)', aid, accountId, 'product_video', name, key, mime, info?.width || null, info?.height || null, { size: buf.length, duration: info?.duration || null }, now());
+    let frames;
+    try { frames = await pickFrames(src, join(dir, 'frames'), { count: 6, width: 1440 }); }
+    catch (e) { throw new AppError(ERR.BAD_INPUT, `这段产品视频没能截出图：${e.message}。换一段光线亮一点的视频，或直接传产品图`); }
+    const ids = [];
+    for (const f of frames) {
+      const fid = newId('ast');
+      const fkey = `acc/${accountId}/assets/product/${fid}.jpg`;
+      await S.storage.put(fkey, readFileSync(f.file), { contentType: 'image/jpeg' });
+      let fi = null;
+      try { fi = await probe(f.file); } catch (_) {}
+      S.db.run('INSERT INTO assets(id,account_id,kind,name,storage_key,mime,width,height,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)', fid, accountId, 'product', `${name}（视频第 ${f.t.toFixed(1)} 秒）`, fkey, 'image/jpeg', fi?.width || null, fi?.height || null, { angle: '', fromVideo: aid, t: Math.round(f.t * 100) / 100 }, now());
+      ids.push(fid);
+    }
+    const tips = [`从视频里截了 ${ids.length} 张不同角度的产品图，不满意的可以删掉`];
+    if (info?.duration && info.duration < 5) tips.push(`视频只有 ${Math.round(info.duration)} 秒，绕着产品慢慢转一圈拍 10~30 秒，角度会更全`);
+    if (ids.length < 3) tips.push('视频里的角度变化不大，建议转一圈拍，或再补几张侧面、背面、细节图');
+    return { ids, tips };
+  } finally { S.rmTmp(dir); }
 }

@@ -124,14 +124,15 @@ test('字幕位置和样式取风格锚（没有锚就用默认，不超出安�
 });
 
 test('两条渲染路径：默认干净画面 + 代码叠字；切到 model 时让模型直接写字（样式统一、位置大致参考）', () => {
-  const engine = { refLabel: (i) => `图片${i + 1}` };
+  const engine = { refLabel: (i) => `@图片${i + 1}` };
   const items = normalizeContract(collectTexts(shots), { items: [{ id: 't0_0', action: 'replace', text: '和田玉手镯总挑不对？' }] });
   const seg = { start: 0, end: 3, duration: 3 };
   const segTexts = textsInSegment(items, seg);
   const base = { contract: null, engine, person: { mode: 'none', images: [] }, products: [], relay: null, productName: '手镯' };
   const a = buildPrompt({ ...base, textMode: 'overlay', segTexts });
-  assert.match(a, /不要出现任何文字/);
-  assert.match(a, /成片的字幕和花字后期按统一样式另加/);
+  // D83：干净画面用正向写法（skill 的否定卡：写「不要文字」反而召唤文字）
+  assert.match(a, /全片画幅保持干净/);
+  assert.doesNotMatch(a, /不要出现任何文字/);
   assert.doesNotMatch(a, /和田玉手镯总挑不对/);
   const b = buildPrompt({ ...base, textMode: 'model', segTexts });
   assert.match(b, /在画面里写出以下文字.*「和田玉手镯总挑不对？」/);

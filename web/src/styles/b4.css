@@ -58,7 +58,7 @@
 .tl i.t-redo { background: #ff8aa0; }
 .tl i.t-gold, .tl i.t-paused { background: var(--gold); opacity: .7; }
 .wk-foot { position: sticky; bottom: 0; z-index: 4; margin-top: auto; padding: 12px 0 18px; display: flex; align-items: center; gap: 12px; background: var(--bg); box-shadow: 0 -10px 18px -14px rgba(0, 0, 0, .9); }
-.wk-right { padding-bottom: 8px; }
+.wk-right { padding-bottom: 0; } /* 底部「合成成片」栏是 sticky：滚动区下面留白会让后面的内容从栏下面透出来 */
 
 /* 配音 */
 .voice-card { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
@@ -107,3 +107,35 @@
 .segpv-stage.both .segpv-v { max-height: min(58vh, 560px); }
 .segpv-lab { margin-top: 6px; }
 .segpv-tip { margin-top: 12px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.5; color: var(--gold); background: rgba(255, 200, 90, .07); border: 1px solid rgba(255, 200, 90, .18); }
+
+/* 变装视频：逐套选穿哪件（2026-12-17） */
+.looks-list { display: flex; flex-direction: column; gap: 8px; }
+.looks-row { display: grid; grid-template-columns: 54px 1fr auto; gap: 12px; align-items: center; padding: 8px; border-radius: 10px; background: rgba(255, 255, 255, .03); border: 1px solid var(--gline); }
+.looks-thumb { width: 54px; height: 72px; border-radius: 8px; overflow: hidden; background: #1c1c26; }
+.looks-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.looks-mid { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.looks-pick { display: flex; align-items: center; gap: 8px; }
+.looks-cover { width: 28px; height: 28px; border-radius: 6px; object-fit: cover; }
+.looks-select { height: 30px; min-width: 190px; max-width: 240px; }
+.seg-looks { margin-top: 2px; color: var(--lav); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 确认页：像是换装视频的提示（2026-12-17） */
+.confirm2-tip { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 200, 92, .08); border: 1px solid rgba(255, 200, 92, .28); color: var(--gold); }
+.confirm2-tip .xs { color: var(--text-2); line-height: 1.6; }
+.looks-wait { border-color: rgba(255, 200, 92, .45); background: linear-gradient(180deg, rgba(255, 200, 92, .07), rgba(20, 20, 28, .7) 120px); }
+/* 口播长度适配：成片多长、截还是续拍（2026-12-17） */
+.confirm2-plan { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: rgba(124, 108, 255, .08); border: 1px solid rgba(124, 108, 255, .28); color: var(--lav); }
+.confirm2-plan .xs { color: var(--text-2); line-height: 1.6; }
+.confirm2-plan.warn { background: rgba(255, 200, 92, .08); border-color: rgba(255, 200, 92, .32); color: var(--gold); }
+.confirm2-plan .confirm2-plan-w { color: var(--gold); }
+.confirm2-plan.compact { margin: 6px 0 2px; }
+.seg-tail { color: var(--lav); }
+
+/* 卡点变装整条生成：造型方案（定妆照）2026-12-18 */
+.styl-text { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.styl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 10px; }
+.styl-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 10px; background: rgba(255, 255, 255, .03); border: 1px solid var(--gline); }
+.styl-img { position: relative; aspect-ratio: 9 / 16; border-radius: 8px; overflow: hidden; background: #1c1c26; }
+.styl-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.styl-mask { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--lav); }
+.styl-card .textarea { font-size: 12px; line-height: 1.5; padding: 6px 8px; resize: vertical; }

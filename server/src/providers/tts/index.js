@@ -120,6 +120,38 @@ export function makeAliyunTts(cfg, { fetchImpl = fetch } = {}) {
   };
 }
 
+/**
+ * 照参考声音念稿子（2026-12-19 D96）：火山方舟 Seed-Audio-1.5「音频参考」（文本 + 参考音频 → 用这个音色说话）。
+ * POST {ark}/contents/generations，同步返回 content.audios[].url（24 小时有效）；参考音频 2~30 秒、WAV/MP3。
+ * 12-19 真机：用说话视频里 5 秒的声音念 33 字口播，一字不差、音高和视频模型生成的一致（偏慢，speech_rate 调快一点）。
+ */
+export function makeSeedAudioRef(cfg, { fetchImpl = fetch } = {}) {
+  const sa = cfg.tts?.seedAudio || {};
+  const base = String(cfg.ark?.baseUrl || 'https://ark.cn-beijing.volces.com/api/v3').replace(/\/$/, '');
+  return async function synthesizeRef({ text, refUrl, speed = 1 }) {
+    if (!cfg.ark?.apiKey) throw new AppError(ERR.PROVIDER_CONFIG, '照参考声音配音需要 ARK_API_KEY');
+    if (!/^https?:\/\//.test(refUrl || '')) throw new AppError(ERR.BAD_INPUT, '参考声音必须是公网可访问的地址');
+    const rate = Math.max(-50, Math.min(100, Math.round((sa.speechRate ?? 20) + (Number(speed) - 1) * 100)));
+    const body = {
+      model: sa.model || 'doubao-seed-audio-1-5-261128',
+      content: [
+        { type: 'audio_url', audio_url: { url: refUrl }, role: 'reference_audio' },
+        { type: 'text', text: `用 @音频1 的音色朗读，一字不差，语气自然，像平时对着镜头口播一样：“${String(text).trim()}”` },
+      ],
+      output_format: 'mp3',
+      audio_config: { sample_rate: 44100, speech_rate: rate },
+    };
+    const r = await fetchImpl(`${base}/contents/generations`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.ark.apiKey}` }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) throw new AppError(ERR.PROVIDER_ERROR, `Seed-Audio 配音失败（${r.status}）：${j.error?.message || j.error?.code || ''}`);
+    const url = j.content?.audios?.[0]?.url;
+    if (!url) throw new AppError(ERR.PROVIDER_ERROR, 'Seed-Audio 没返回音频');
+    const buf = Buffer.from(await (await fetchImpl(url)).arrayBuffer());
+    const sec = (Number(j.usage?.final_duration_ms || j.usage?.duration_ms) || 0) / 1000;
+    return { buffer: buf, format: 'mp3', durationSec: sec, cost: { provider: 'seed-audio', model: body.model, yuan: (sec / 60) * (sa.pricePerMin ?? 1.2) } };
+  };
+}
+
 export function makeMockTts(cfg = {}) {
   const cfgPrice = cfg.tts?.clonePriceYuan ?? 5;
   return {

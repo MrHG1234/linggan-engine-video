@@ -61,7 +61,7 @@ export default function Settings() {
       <div className="set-card">
         <Row icon={FolderOpen} title="成片保存文件夹" desc={native ? '客户端会自动把成片存一份到这里' : '仅电脑客户端可用'}
           disabled={!native} onClick={() => window.ljClient?.openSaveDir?.()} />
-        <Row icon={Users} title="人物" desc={unverified ? `${unverified} 个人物还没认证 · 认证后才能换脸出镜` : '都已认证'} onClick={() => nav('/settings/people')}
+        <Row icon={Users} title="人物" desc={!persons?.length ? '还没有人物 · 不加也行，做视频时默认用原视频里的人' : unverified ? `${unverified} 个人物还没认证 · 认证后换出来的脸更像` : `${persons.length} 个人物，都已认证`} onClick={() => nav('/settings/people')}
           right={unverified ? <Tag tone="hard">发起认证</Tag> : null} />
         <Row icon={ShieldCheck} title="信任模式" desc="即将开放：每段都好了自动合成" disabled />
         <Row icon={KeyRound} title="修改密码" onClick={() => setOpenPw((x) => !x)} desc="建议定期换一次" />

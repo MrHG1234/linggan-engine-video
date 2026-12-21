@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeAudioSeparation, buildArkSepBody, parseArkSepResult } from '../src/providers/misc/index.js';
 import { checkSeparatedBgm, BGM_CHECK, separateBgm } from '../src/pipeline/analyze.js';
-import { pickBgm } from '../src/pipeline/compose.js';
+import { pickBgm, bgmAskText } from '../src/pipeline/compose.js';
 import { loadConfig, configSummary } from '../src/config.js';
 
 const baseCfg = (audioSep) => ({ audioSep, ark: { apiKey: 'test-ark-key', baseUrl: 'https://ark.example.com/api/v3' } });
@@ -95,17 +95,27 @@ test('分离出来的伴奏要过三项检查：时长、静音、残留人声',
   assert.equal(BGM_CHECK.maxDurationDiffSec, 0.5);
 });
 
-test('成片取哪条音乐：绝不把原片音轨当背景音乐', () => {
+test('成片取哪条音乐（D85）：用原片音乐就真用；有口播的原片绝不整条用原音轨；用不了就问客户，不悄悄换', () => {
   const src = { storageKey: 'p/benchmark.mp4', bgmKey: 'p/bm_bgm.m4a' };
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src }), { kind: 'original', key: 'p/bm_bgm.m4a' });
-  // 只有原片音轨、没有分出来的伴奏 → 节奏相近的音乐
-  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src: { storageKey: 'p/benchmark.mp4' } }), { kind: 'ambient' });
-  // 就算 bgmKey 被误写成原音轨，也不用
-  assert.deepEqual(pickBgm({ opts: {}, src: { storageKey: 'p/benchmark.mp4', bgmKey: 'p/benchmark.mp4' } }), { kind: 'ambient' });
+  // 原片只有背景音乐（没人讲话）→ 原音轨本身就是背景音乐，整条直接用
+  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src: { storageKey: 'p/benchmark.mp4' }, hasSpeech: false }), { kind: 'original', key: 'p/benchmark.mp4', whole: true });
+  // 有口播、没分出伴奏 → 问客户（不再退回节奏相近的音乐）
+  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src: { storageKey: 'p/benchmark.mp4', bgmFallback: '分轨失败' } }), { kind: 'ask', reason: '分轨失败', canAccept: false });
+  // 分出来了但残留人声：问客户，可以选「仍然用」；选了才用
+  const residue = { storageKey: 'p/benchmark.mp4', bgmFallback: '残留人声', bgmCheckKey: 'p/bm_bgm_check.m4a' };
+  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original' } }, src: residue }), { kind: 'ask', reason: '残留人声', canAccept: true });
+  assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'original', acceptResidue: true } }, src: residue }), { kind: 'original', key: 'p/bm_bgm_check.m4a', residue: true });
+  assert.match(bgmAskText({ reason: '残留人声' }), /还能听到原来的说话声/);
+  // 就算 bgmKey 被误写成原音轨，有口播时也不用
+  assert.equal(pickBgm({ opts: {}, src: { storageKey: 'p/benchmark.mp4', bgmKey: 'p/benchmark.mp4' } }).kind, 'ask');
+  // 不知道有没有口播（老数据）按有口播处理：不整条用原音轨
+  assert.equal(pickBgm({ opts: {}, src: { storageKey: 'p/benchmark.mp4' } }).kind, 'ask');
+  assert.equal(pickBgm({ opts: {}, src: { storageKey: 'p/benchmark.mp4', hasAudio: false }, hasSpeech: false }).kind, 'ask', '原片没声音');
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'none' } }, src }), { kind: 'none' });
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'upload', assetId: 'ast_1' } }, src }), { kind: 'upload', assetId: 'ast_1' });
+  assert.equal(pickBgm({ opts: { bgm: { mode: 'upload' } }, src }).kind, 'ask', '选了上传但没传');
   assert.deepEqual(pickBgm({ opts: { bgm: { mode: 'ambient' } }, src }), { kind: 'ambient' });
-  assert.deepEqual(pickBgm({}), { kind: 'ambient' });
 });
 
 test('真实模式没配分轨地址 / Key：视为未启用，后台只显示有没有配（不显示地址和令牌）', () => {

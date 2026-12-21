@@ -141,7 +141,7 @@ export class Agent {
           const keep = setInterval(() => progress({ text: '处理中…' }), 30000);
           try {
             const dl = await a.download(p.item, join(dir, 'source.mp4'));
-            const prep = await prepVideo(dl.file, { workDir: dir, segment: p.segment, onProgress: (x) => progress(x) });
+            const prep = await prepVideo(dl.file, { workDir: dir, onProgress: (x) => progress(x) });
             const manifest = await uploadPrep(prep, { source: dl.file, prefix: p.prefix, upload: (key, buf) => this.upload(key, buf), onProgress: (x) => progress(x) });
             return { ...manifest, item: dl.item };
           } finally { clearInterval(keep); }

@@ -84,11 +84,23 @@ const generators = {
     const parts = n >= 4
       ? [{ part: '钩子', shotIndexes: [0] }, { part: '痛点 / 展示', shotIndexes: shots.slice(1, Math.ceil(n / 2)).map((s) => s.index) }, { part: '卖点', shotIndexes: shots.slice(Math.ceil(n / 2), n - 1).map((s) => s.index) }, { part: '引导', shotIndexes: [n - 1] }]
       : [{ part: '钩子', shotIndexes: [0] }, { part: '展示与卖点', shotIndexes: shots.slice(1).map((s) => s.index) }];
-    const dur = shots.reduce((a, s) => a + s.duration, 0);
+    const dur = shots.reduce((a, s) => a + s.duration, 0) || Number(meta.durationSec) || (tr.at(-1)?.end ?? 0);
+    // 每段必须带 start/end：服务端要按这些时间边界切物理片段（真实模型同样要求），只给 shotIndexes 无法定位
+    // 这里按镜头时长比例把全片均分给各段，保证首尾相接且覆盖全片
+    const weights = parts.map((p) => Math.max(1, p.shotIndexes.length));
+    const totalW = weights.reduce((a, b) => a + b, 0);
+    let cursor = 0;
+    const withTime = parts.map((p, i) => {
+      const start = cursor;
+      const end = i === parts.length - 1 ? dur : Math.round((cursor + (dur * weights[i]) / totalW) * 1000) / 1000;
+      cursor = end;
+      return { ...p, start: Math.round(start * 1000) / 1000, end };
+    });
     return {
+      narration: { hasSpeech: !!(meta.speechDet?.present ?? (tr.length > 0)), reason: tr.length ? '转写里有人对镜头讲话的内容' : '没有识别到口播' },
       hook: { text: tr[0]?.text || '开场直接展示上手效果', visual: shots[0]?.vision?.action || '人物面对镜头', type: /吗|是不是|？|\?/.test(tr[0]?.text || '') ? '提问' : '结果前置', why: '开口就点中目标人群的真实困扰，同时画面直接给出产品，3 秒内交代「这条和你有关」。' },
       rhythm: { shotCount: n, avgShotSec: Math.round((dur / n) * 10) / 10, description: `共 ${n} 个镜头，平均 ${(dur / n).toFixed(1)} 秒一切；开头快切抓注意力，中段在产品特写上停留更久，结尾干脆收束。` },
-      structure: parts.map((p) => ({ ...p, purpose: { 钩子: '留住人', '痛点 / 展示': '让人对号入座并看到产品', 卖点: '讲清为什么值得', 引导: '给出下一步动作', 展示与卖点: '展示产品并讲清价值' }[p.part] })),
+      structure: withTime.map((p) => ({ ...p, purpose: { 钩子: '留住人', '痛点 / 展示': '让人对号入座并看到产品', 卖点: '讲清为什么值得', 引导: '给出下一步动作', 展示与卖点: '展示产品并讲清价值' }[p.part] })),
       shotRoles: shots.map((s, i) => ({ index: s.index, role: i === 0 ? '钩子：抛出问题/亮出效果' : i === n - 1 ? '收尾引导' : s.vision?.productVisible ? '产品展示/卖点' : '情绪铺垫' })),
       whyViral: ['钩子与目标人群强相关，前 3 秒留存高', '产品特写镜头多、质感好，评论区追问款式', '时长短、信息密度高，完播率好'],
       styleAnchor: { color: '暖调、低饱和', lighting: '柔和自然光', composition: '竖屏居中、主体占画面 1/2 以上', mood: '温柔、有质感' },
@@ -101,16 +113,55 @@ const generators = {
     return { gender: '女', ageRange: '28-35', face: '鹅蛋脸，眉眼温和', hair: '黑色及肩中长发', skin: '自然白皙', build: '匀称', style: '温柔知性，常穿浅色针织', promptZh: '一位约 30 岁的东方女性，鹅蛋脸、眉眼温和，黑色及肩中长发，肤色自然白皙，身材匀称，穿浅色针织上衣，气质温柔知性。' };
   },
 
+  // D83：提示词优化。模拟环境原样返回草稿（真实环境由 LLM 按 skill 改写）
+  // 卡点变装造型方案：模拟环境给一个固定方案
+  outfitStyling(meta) {
+    return {
+      scene: '墙面换成浅暖灰色，地面换成浅灰木纹地砖，柜子换成浅木色，柜子上的摆件换成一盆绿植',
+      opening: '0.0秒侧身站在门口；1.5秒转身面向镜头撩一下头发；3.5秒站定双手插兜看向镜头',
+      looks: (meta.looks || []).map((l) => ({ lookId: l.lookId, hair: '长发披肩', makeup: '自然妆', accessories: '细项链', shoes: '小白鞋' })),
+    };
+  },
+  // D98：原片上的字（模拟：每帧一条字幕 + 开头一个标题 + 一个标签 + 一个箭头）
+  overlayLocate(meta) {
+    return { frames: (meta.times || []).map((t) => ({ t, items: [
+      { kind: '字幕', text: '模拟字幕', box: [150, 820, 850, 870], color: '#FFFFFF', stroke: '#000000' },
+      ...(t < 1 ? [{ kind: '标题', text: '哈喽！', box: [520, 160, 940, 290], color: '#FFFFFF', stroke: '#000000' }] : []),
+      { kind: '标签', text: '原品牌 原产品', box: [440, 620, 900, 700], color: '#FFE15A', stroke: '' },
+      ...(t > 1 && t < 3 ? [{ kind: '箭头', text: '', box: [780, 280, 900, 390], color: '#E81C24', stroke: '' }] : []),
+    ] })) };
+  },
+  overlayOcr() { return [{ bbox_2d: [150, 822, 850, 868], text: '模拟字幕' }, { bbox_2d: [520, 630, 700, 660], text: '原品牌' }, { bbox_2d: [520, 666, 900, 692], text: '原产品' }]; },
+  productLocate() { return { box: [300, 500, 600, 700] }; },
+  speechScene() { return { scene: '明亮的现代办公室休息区，浅暖色墙面，人物身后是一排浅木色书架和几盆绿植，顶上是暖白色筒灯，背景自然虚化' }; },
+  // 口播一段的字幕花字计划：按字幕段把新口播等分（只验证流程）
+  speechSegPlan(meta) {
+    const n = Math.max(1, (meta.intervals || []).length);
+    const t = [...String(meta.speech || '').replace(/[，。！？、,.!?]/g, '')];
+    const per = Math.ceil(t.length / n) || 1;
+    const subs = (meta.intervals || []).length ? Array.from({ length: n }, (_, i) => ({ from: i + 1, to: i + 1, orig: `原字幕${i + 1}`, origHighlight: '', text: t.slice(i * per, (i + 1) * per).join(''), highlight: '' })).filter((x) => x.text) : [];
+    return { subtitles: subs, subtitleStyle: '白色粗体、细黑描边', highlightStyle: '亮黄色、大一号的粗体', subtitlePos: '整行居中，在画面约 78% 高度处', others: [{ orig: '旧品牌 旧产品', kind: '产品标签', style: '黄色字', where: '产品旁边', from: 0.5, to: 3, action: 'replace', text: meta.product?.name || '新产品' }], stickers: '', oldProduct: '原来的产品', show: '照原视频的拿法展示' };
+  },
+  // 口播读音提示：模拟环境把数字和英文字母挑出来（读音随便给，只验证流程）
+  speechReading(meta) {
+    const t = String(meta.text || '');
+    const items = [...new Set(t.match(/[A-Za-z]+|\d+%?/g) || [])].slice(0, 12).map((x) => ({ text: x, pinyin: /^[A-Za-z]+$/.test(x) ? x.toUpperCase().split('').join(' ') : 'mock' }));
+    return { items, chars: (meta.polyphones || []).map((x) => ({ n: x.n, pinyin: 'mock' })) };
+  },
+  videoPromptOptimize(meta) {
+    return { prompt: String(meta.draft || ''), notes: '模拟：原样返回草稿' };
+  },
   segmentContract(meta) {
     const p = meta.productName || '产品';
     return {
       segments: (meta.segments || []).map((s) => ({
         index: s.index,
+        original_objects: ['人物', '商品', '背景场景'],
         preserve: '原片的动作、运镜、构图、景别、节奏、光线与背景布局',
         change: `场景换成相近的同类场景；人物换成参考人物（五官发型一致，表情动作照原片）；产品换成${p}（款式材质 100% 还原）`,
         existing_objects: ['桌面', '背景墙'],
         remove: ['画面花字字幕', '贴纸', '原产品残影'],
-        edit_prompt: `严格编辑@视频1：将视频中的人物替换为{{PERSON_REFS}}中的同一个人（保持五官、发型、肤色一致，表情、口型、手势照原视频），将视频中的商品替换为{{PRODUCT_REFS}}中的${p}{{RELAY_REF}}。几乎一比一还原原视频的动作、运镜、构图、节奏和光线，背景换成同类型、氛围相近的场景；去掉画面上的花字字幕；${p}的形状、材质、纹理、颜色、比例严格以参考图为准，不得增减细节，不得出现文字或 LOGO。`,
+        edit_prompt: `把视频中的人物替换为{{PERSON_REFS}}中的同一个人（保持五官、发型、肤色一致，表情、口型、手势照原视频），把视频中的商品替换为{{PRODUCT_REFS}}中的${p}{{RELAY_REF}}；背景换成同类型、氛围相近的场景。几乎一比一还原原视频的动作、运镜、构图、节奏和光线；去掉画面上的花字字幕；${p}的形状、材质、纹理、颜色、比例严格以参考图为准，不得增减细节，不得出现文字或 LOGO。`,
       })),
     };
   },
@@ -165,7 +216,7 @@ const generators = {
       scale: ['近景', '特写', '中景'][i % 3], camera: ['固定', '推', '手持晃动'][i % 3],
       action: face ? '人物面对镜头说话，抬手展示手腕上的产品' : '产品在手腕上缓慢转动，展示质感',
       subjects: face ? ['女性主播', '手镯'] : ['手镯', '手腕'],
-      productVisible: true, productDesc: '浅色玉质宽版手镯', faceVisible: face, facePosition: face ? '画面上方居中' : '',
+      productVisible: true, productDesc: '浅色玉质宽版手镯', faceVisible: face, facePosition: face ? '画面上方居中' : '', outfit: face ? '浅色针织上衣' : '', outfitChangeInShot: false,
       textOverlay: meta.text || '', lighting: '柔和暖光',
       // 模拟：与 mock 浏览器合成的对标视频一致——每个镜头顶部居中一条标题花字；第 2 个镜头底部另有一条原字幕
       texts: [{ text: ['你是不是也挑不到合适的', '先看上手效果', '近看细节', '再看光泽', '日常怎么搭', '喜欢就关注我'][i % 6], box: { x: 0.1, y: 0.045, w: 0.8, h: 0.055 }, style: i === 0 ? '标题' : '标签', frames: pick(['first', 'mid', 'last']) },
@@ -184,6 +235,18 @@ const generators = {
         subtitle: { color: '#FFFFFF', stroke: '#000000', bg: '', size: 'medium', bold: true },
         emphasis: { color: '#FFE14D', stroke: '#000000', bg: '', size: 'medium', bold: true, anim: 'pop' },
       },
+    };
+  },
+
+  // 看穿搭：标题里有「变装 / 换装」的对标 → 前一半帧是第 1 套、后一半是第 2 套；其他一律「只有一套」
+  looks(meta) {
+    const frames = Array.isArray(meta.frames) ? meta.frames : [];
+    if (!/变装|换装/.test(String(meta.title || '')) || frames.length < 2) return { isOutfitChange: false, kind: '无', confidence: 0.9, looks: [{ id: 1, desc: '浅色针织上衣', role: '主推' }], frames: frames.map((f) => ({ label: f.label, look: 1 })), unsure: [] };
+    const half = Math.ceil(frames.length / 2);
+    return {
+      isOutfitChange: true, kind: '卡点变装', confidence: 0.88,
+      looks: [{ id: 1, desc: '米白针织开衫+蕾丝长裙', role: '主推' }, { id: 2, desc: '黑色吊带短裙', role: '主推' }],
+      frames: frames.map((f, i) => ({ label: f.label, look: i < half ? 1 : 2 })), unsure: [],
     };
   },
 

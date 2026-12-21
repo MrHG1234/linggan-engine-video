@@ -49,7 +49,7 @@ export function scrub(text) {
 /** 任务类型 → 客户看到的名字 */
 export const CUSTOMER_JOB_LABELS = {
   recognize_asset: '识别素材',
-  plan_keywords: '准备找爆款', find_benchmarks: '找爆款', analyze_benchmark: '看原视频', lookbook: '形象预览', portrait: '本人认证', voice_clone: '声音定制',
+  plan_keywords: '准备找爆款', find_benchmarks: '找爆款', fetch_source: '准备原视频', prefetch_benchmark: '准备原视频', analyze_benchmark: '看原视频', lookbook: '形象预览', styling: '定妆照', portrait: '本人认证', voice_clone: '声音定制',
   write_script: '写文案', voice: '配音', render: '分段制作', render_segment: '做一段', segment_post: '对口型', make: '制作', finalize: '合成成片', compose: '合成成片',
   retention: '作品保存提醒', save_local: '存到本地',
 };
@@ -57,6 +57,8 @@ export const CUSTOMER_JOB_LABELS = {
 /** 错误给客户看：有错误码的用大白话，没有的去掉实现细节 */
 export function customerError(code, message) {
   if (!message && !code) return null;
+  // 上游拒收一律用大白话：报文里必然带上游厂商名、参数名、模型名（400 InvalidParameter / content[4] / doubao-seedance-2-5），不能给客户看
+  if (code === 'PROVIDER_REJECT') return ERROR_TEXT[code];
   if (code && ERROR_TEXT[code] && (!message || /PrivacyInformation|Seedance|Kling|火山|方舟|模型|API|token|ECONN|fetch|HTTP|\b[45]\d\d\b|stack|undefined|null/i.test(message))) return ERROR_TEXT[code];
   const s = scrub(message);
   if (/ECONN|ETIMEDOUT|socket|fetch failed|TypeError|ReferenceError|SyntaxError|Cannot read|undefined is not/i.test(s)) return '处理时遇到网络或系统问题，系统会自动重试；如果一直不行请联系我们';

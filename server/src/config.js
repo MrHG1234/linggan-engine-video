@@ -89,6 +89,8 @@ export function loadConfig(overrides = {}) {
       baseUrl: env('REDFOX_BASE_URL', 'https://redfox.hk'),
       searchPool: env('REDFOX_SEARCH_POOL', 'quality') === 'broad' ? 'broad' : 'quality',
     },
+    // 导出剪映工程（D98）：跑 server/tools/jianying/make_draft.py 的 Python（装了 pyJianYingDraft；服务器上是 /opt/linggan/pyenv）
+    jianying: { python: env('JIANYING_PYTHON', existsSync('/opt/linggan/pyenv/bin/python') ? '/opt/linggan/pyenv/bin/python' : 'python3') },
     trustMode: bool('TRUST_MODE', false),          // 信任模式（后台预留，界面不上）：每段都好了直接合成成片
     retentionDays: int('WORK_RETENTION_DAYS', 15), // 作品在服务器保存天数
     remindBeforeDays: int('WORK_REMIND_BEFORE_DAYS', 3),
@@ -105,18 +107,23 @@ export function loadConfig(overrides = {}) {
     vision: {
       provider: pick('VISION_PROVIDER', 'qwen-vl'),
       model: env('VISION_MODEL', 'qwen3.7-plus'), qcModel: env('VISION_QC_MODEL', 'qwen3.7-plus'),
+      ocrModel: env('OCR_MODEL', 'qwen3.5-ocr'), // 精确读字的位置（D98：看原视频记下原片每条字的框，擦字 / 系统加字用）
       doubaoModel: env('DOUBAO_VISION_MODEL', 'doubao-1-5-vision-pro-32k-250115'),
       faceDetector: mock ? 'mock' : env('FACE_DETECTOR', 'vision'),
       // 送给 AI 看的帧数（客户电脑照旧抽 3 张，这里只决定送几张给 AI 看）：auto | 3 | 2 | 1，其他值当 auto
       shotFrames: ['3', '2', '1'].includes(env('SHOT_VISION_FRAMES', 'auto')) ? env('SHOT_VISION_FRAMES', 'auto') : 'auto',
       // 全片风格锚抽几帧看（3~10）
       styleFrames: Math.max(3, Math.min(10, int('STYLE_ANCHOR_FRAMES', 6))),
+      // 变装视频「看穿搭」（2026-12-17）：off 关掉整步；最多送几帧；AI 把握低于多少就当不是变装
+      looks: env('LOOKS_DETECT', 'on') !== 'off',
+      looksMaxFrames: Math.max(6, Math.min(48, int('LOOKS_MAX_FRAMES', 32))),
+      looksMinConfidence: Math.max(0, Math.min(1, Number(env('LOOKS_MIN_CONFIDENCE', '0.6')) || 0.6)),
     },
     // 火山 AI MediaKit（对口型 + 音乐分轨共用一个 Key）
     mediakit: { apiKey: env('MEDIAKIT_API_KEY'), baseUrl: env('MEDIAKIT_BASE_URL', 'https://mediakit.cn-beijing.volces.com') },
     ark: { apiKey: env('ARK_API_KEY'), baseUrl: env('ARK_BASE_URL', 'https://ark.cn-beijing.volces.com/api/v3') },
     video: {
-      providers: mock ? ['mock'] : env('VIDEO_PROVIDERS', 'seedance').split(',').map((s) => s.trim()).filter(Boolean),
+      providers: mock ? ['mock'] : env('VIDEO_PROVIDERS', 'happywan') /* 2026-12-18 用户定：全部走万相（HappyWan），不再用 Seedance */.split(',').map((s) => s.trim()).filter(Boolean),
       seedanceModel: env('SEEDANCE_MODEL', 'doubao-seedance-2-5-260628'),
       resolution: env('SEEDANCE_RESOLUTION', '720p'),
       seedancePrice: float('SEEDANCE_PRICE_PER_SEC_YUAN', 1.83),
@@ -127,8 +134,32 @@ export function loadConfig(overrides = {}) {
       finalResolution: segmentResolution,
       klingEnabled: bool('KLING_ENABLED', false),
       kling: { accessKey: env('KLING_ACCESS_KEY'), secretKey: env('KLING_SECRET_KEY'), baseUrl: env('KLING_BASE_URL', 'https://api-beijing.klingai.com'), price: float('KLING_PRICE_PER_SEC_YUAN', 0.6) },
+      // 阿里云百炼 HappyWan：真人素材兜底引擎（Seedance 的 edit 会因 PrivacyInformation 拒收真人参考视频）。
+      // 必须用业务空间专属域名，公共 dashscope 域名不支持这个模型。默认 720P。
+      happywan: {
+        apiKey: env('DASHSCOPE_API_KEY'),
+        // 没单独填就复用 DASHSCOPE_BASE_URL：剥掉 /compatible-mode/v1 后缀得到业务空间根域名
+        baseUrl: env('DASHSCOPE_HAPPYWAN_BASE_URL') || String(env('DASHSCOPE_BASE_URL') || '').replace(/\/compatible-mode\/v\d+\/?$/, '').replace(/\/+$/, ''),
+        model: env('HAPPYWAN_MODEL', 'happywan'),
+        resolution: '720p',
+        pricePerSec: float('HAPPYWAN_PRICE_PER_SEC_YUAN', 0.6),
+        // 遇到真人隐私拒收时自动换到它；关掉则只在 VIDEO_PROVIDERS 显式包含时才用
+        fallbackOnPrivacy: bool('HAPPYWAN_FALLBACK_ON_PRIVACY', true),
+        // 提示词里怎么指代素材（D83）：at = @视频1 / @图片N（万相3.0 口径，HappyWan 同一形态，默认）；plain = 参考视频 / 参考图N（D80 旧写法）
+        refStyle: env('HAPPYWAN_REF_STYLE', 'at') === 'plain' ? 'plain' : 'at',
+      },
       candidates: int('PREVIEW_CANDIDATES', int('CANDIDATES_PER_SEGMENT', 1)), // 每段出几版候选（不满意单段重做）
       relay: bool('RELAY', true),
+      // 2026-12-18：第 1 段做好后其余段同时提交（不再一段等一段）；背景要换成相近场景时，用第 1 段的画面当各段的背景参考图
+      parallel: bool('SEGMENT_PARALLEL', true),
+      segmentConcurrency: int('SEGMENT_CONCURRENCY', 3), // 同时生成几段
+      outfitWhole: bool('OUTFIT_WHOLE', true), // 卡点变装整条一次生成（2026-12-18 D94）
+      speechAi: bool('SPEECH_BY_MODEL_AI', true), // AI 改写的口播也让人物照原片开口说（D95）
+      speechChunkMaxSec: float('SPEECH_CHUNK_MAX_SEC', 15), // 12-20 实测：一次生成超过 20 秒口播明显变乱
+      // 用自己口播稿的口播作品画面里的字：plan = 生成无字版、系统照原片加字（D98 默认）；model = 交给视频模型画
+      speechTextMode: env('SPEECH_TEXT_MODE', 'plan') === 'model' ? 'model' : 'plan', // 口播作品：相邻段合并成不超过这么长的一大段（0 = 不合并）
+      minGenSec: float('MIN_GEN_SEC', 2), // 视频模型一次至少生成几秒：更短的段从原片多取一截当参考，生成后剪回这一段
+      scenePlate: bool('SCENE_PLATE', true), // 背景参考图先用生图模型去掉人和字（只留空房间），失败就直接用那一帧
       mockLatencyMs: int('MOCK_VIDEO_LATENCY_MS', 1500),
       mockFailFirst: bool('MOCK_VIDEO_FAIL_FIRST', false),
     },
@@ -144,6 +175,8 @@ export function loadConfig(overrides = {}) {
     tts: {
       provider: pick('TTS_PROVIDER', 'volc'), volcCluster: env('VOLC_TTS_CLUSTER', 'volcano_tts'), volcVoice: env('VOLC_TTS_VOICE', 'zh_female_vv_uranus_bigtts'),
       volcResourceId: env('VOLC_TTS_RESOURCE_ID', 'seed-tts-2.0'), // 豆包语音合成 2.0
+      // 照参考声音念稿子（人物有说话视频时的配音，D96）：火山方舟 Seed-Audio-1.5「音频参考」；官方价格未公布，按第三方约 1 元/分钟保守记 1.2
+      seedAudio: { model: env('SEED_AUDIO_MODEL', 'doubao-seed-audio-1-5-261128'), speechRate: int('SEED_AUDIO_SPEECH_RATE', 20), pricePerMin: float('SEED_AUDIO_PRICE_PER_MIN_YUAN', 1.2) },
       aliyunModel: env('ALIYUN_TTS_MODEL', 'qwen3-tts-flash'), aliyunVoice: env('ALIYUN_TTS_VOICE', 'Cherry'),
       clonePriceYuan: float('VOICE_CLONE_PRICE_YUAN', 5),  // 声音复刻一次性费用（估算，联调后按账单校准）
       cloneSpeakerIds: env('VOLC_TTS_SPEAKER_IDS', '').split(',').map((x) => x.trim()).filter(Boolean), // 火山控制台预先申请的音色 ID 池
@@ -155,6 +188,25 @@ export function loadConfig(overrides = {}) {
     lookbook: { enabled: bool('LOOKBOOK_ENABLED', false) },
     // 字幕与花字两条渲染路径：overlay（默认）= 模型出干净画面（参考帧先擦字）+ 代码叠字；model = 视频模型按提示词直接在画面里写字
     textRenderMode: env('TEXT_RENDER_MODE', 'overlay') === 'model' ? 'model' : 'overlay',
+    // 合成成片（D84，不卡顿）：interp = mci 运动插帧（默认）| blend 相邻帧混合 | none 重复帧；
+    // maxStretch = 生成段时长对不上原段时最多均匀变速多少；seamFade = 同一镜头被切开的接缝交叉淡化秒数（0 关掉）
+    compose: {
+      interp: ['mci', 'blend', 'none'].includes(env('COMPOSE_INTERP', 'mci')) ? env('COMPOSE_INTERP', 'mci') : 'mci',
+      maxStretch: Math.max(0, Math.min(0.3, float('COMPOSE_MAX_STRETCH', 0.15))),
+      seamFade: Math.max(0, Math.min(0.5, float('COMPOSE_SEAM_FADE', 0.2))),
+    },
+    // 发给视频模型的提示词（D83）：代码只拼一份「画布式」短草稿，再连同引擎对应的 skill 交给 LLM 优化后才提交
+    videoPrompt: {
+      optimize: bool('VIDEO_PROMPT_OPTIMIZE', true),
+      model: env('LLM_PROMPT_OPT_MODEL', env('LLM_SCRIPT_MODEL', 'qwen-plus')),
+      // 背景：keep = 背景不变（默认，与画布常规写法一致，成功率高）；similar = 换成同类型、氛围相近的场景（D43 旧口径）
+      // 2026-12-17：没选背景图时默认换成同类型、氛围相近的场景；EDIT_SCENE_MODE=keep 退回保持原背景
+      sceneMode: env('EDIT_SCENE_MODE', 'similar') === 'keep' ? 'keep' : 'similar',
+      maxLen: int('VIDEO_PROMPT_MAX_LEN', 500),
+      // 2026-12-18 口播作品：每段让 LLM 挑出容易念错的地方（多音字 / 数字 / 符号 / 英文缩写）标拼音，加在提示词最后
+      speechReading: bool('SPEECH_READING', true),
+      optimizeSpeech: bool('VIDEO_PROMPT_OPTIMIZE_SPEECH', false), // 口播模板默认不交给 skill 改写
+    },
     // 原片音乐分轨（2026-12-08 拍板 P3）：真实环境默认火山 AI MediaKit（volc-mediakit，没配 MEDIAKIT_API_KEY 就视为未启用）；ark-audio 留作备份，成片用节奏相近的音乐
     audioSep: {
       provider: mock ? env('AUDIO_SEPARATION_PROVIDER', 'mock') : env('AUDIO_SEPARATION_PROVIDER', 'volc-mediakit'),

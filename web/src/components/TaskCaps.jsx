@@ -22,6 +22,7 @@ export function capsOf(works) {
       if (w.state === 'finding') return { ...w, kind: 'find', st: '', title: '找爆款' };
       if (w.state === 'done') return { ...w, kind: 'done', st: '好了', title: w.name };
       if (w.status?.credits || w.status?.key === 'paused') return { ...w, kind: 'paused', st: '已暂停', title: w.name };
+      if (w.status?.looks) return { ...w, kind: 'paused', st: '等你选', title: w.name };
       const seg = String(w.status?.text || '').match(/第\s*(\d+)\/(\d+)\s*段/);
       const st = seg ? `第 ${seg[1]}/${seg[2]} 段` : ({ choosing: '等你挑', ready: '等你确认', finalizing: '合成中', making: '制作中' }[w.state] || '制作中');
       return { ...w, kind: 'run', st, title: w.name };
@@ -80,7 +81,7 @@ export default function TaskCaps({ works = [], mode = 'all', current = null }) {
         <button key={c.id} type="button" className={`cap ${c.kind} ${curId === c.id ? 'cur' : ''} ${openId === c.id ? 'open' : ''}`}
           onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setAnchor({ left: r.left, top: r.bottom + 8 }); setOpenId(openId === c.id ? null : c.id); }} title={c.title}>
           <span className="cv">
-            {c.kind === 'find' ? <Search size={14} style={{ color: 'var(--lav)' }} /> : c.cover ? <img src={c.cover} alt="" referrerPolicy="no-referrer" /> : <span className="spin" />}
+            {c.kind === 'find' ? <Search size={14} style={{ color: 'var(--lav)' }} /> : c.cover ? <img src={c.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.replaceWith(Object.assign(document.createElement('span'), { className: 'cap-noimg' })); }} /> : <span className="spin" />}
           </span>
           <span className="ellipsis" style={{ maxWidth: 110 }}>{c.kind === 'find' ? '找爆款' : c.title}</span>
           {c.st && <span className="st">{c.st}</span>}

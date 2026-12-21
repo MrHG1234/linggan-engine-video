@@ -87,10 +87,10 @@ export default function Library() {
         <span className="xs faint" style={{ marginLeft: 'auto' }}>这里的东西在首页打 @ 就能用进句子</span>
       </div>
 
-      <label className="lib-rights">
+      {['product', 'person', 'scene'].includes(tab) && <label className="lib-rights">
         <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} />
         <span>我确认这些素材是我本人的，或已获得授权{rights ? '' : '（勾选后才能上传产品 / 人物 / 场景）'}</span>
-      </label>
+      </label>}
 
       {tab === 'product' && (!data.products ? <Skeleton h={160} /> : (
         <div className="lib-grid">
@@ -112,7 +112,7 @@ export default function Library() {
               <div className="lib-acts">
                 <Button size="sm" variant="ghost" onClick={() => nav(`/library/products/${p.id}`)}>补几句</Button>
                 <Button size="sm" variant="ghost" onClick={() => setEditP(p)}>编辑</Button>
-                <Button size="sm" variant="ghost" onClick={async () => { if (!window.confirm(`删掉「${p.name}」？已经做过的作品不受影响。`)) return; await del(`/api/products/${p.id}`); toast({ kind: 'success', title: '已删除' }); load(); }}>删除</Button>
+                <Button size="sm" variant="ghost" className="lib-del" icon={Trash2} title="删除" aria-label="删除" onClick={async () => { if (!window.confirm(`删掉「${p.name}」？已经做过的作品不受影响。`)) return; await del(`/api/products/${p.id}`); toast({ kind: 'success', title: '已删除' }); load(); }} />
               </div>
             </Card>
           ))}
@@ -122,51 +122,11 @@ export default function Library() {
 
       {tab === 'person' && (!data.persons ? <Skeleton h={160} /> : (
         <>
-        <div className="lib-four">
-          <section className="lib-block">
-            <div className="lib-block-h"><b>人物</b><Button size="sm" variant="ghost" onClick={() => setPer(true)}>新加人物</Button></div>
-            <div className="lib-block-b">
-              {data.persons.slice(0, 4).map((x) => (
-                <div key={x.id} className="lib-mini">
-                  <div className="lib-mini-img">{x.images?.[0] ? <img src={x.images[0].url} alt="" /> : <UserRound size={16} />}{x.verified && <span className="lib-mini-ok">已认证</span>}</div>
-                  <span className="xs ellipsis">{x.name}</span>
-                </div>
-              ))}
-              <button type="button" className="lib-mini lib-mini-add" onClick={() => setPer(true)}><Plus size={16} /><span className="xs">新加</span></button>
-            </div>
-          </section>
-          <section className="lib-block">
-            <div className="lib-block-h"><b>声音</b><span className="xs faint">{data.voices?.length || 0} 个</span></div>
-            <div className="lib-block-b col">
-              {(data.voices || []).slice(0, 3).map((v) => (
-                <div key={v.id} className="row" style={{ gap: 8 }}><span className="avatar" style={{ width: 26, height: 26, fontSize: 11 }}>{(v.name || '声')[0]}</span><span className="grow sm ellipsis">{v.name}</span>
-                  {v.sampleUrl && <Button size="sm" variant="ghost" onClick={() => new Audio(v.sampleUrl).play().catch(() => {})}>试听</Button>}</div>
-              ))}
-              <div className="xs faint">「用我自己的声音」即将开放</div>
-            </div>
-          </section>
-          <section className="lib-block">
-            <div className="lib-block-h"><b>场景</b><Button size="sm" variant="ghost" onClick={() => upScene.current?.click()}>加场景</Button></div>
-            <div className="lib-block-b">
-              {(data.scenes || []).slice(0, 4).map((x) => (
-                <div key={x.id} className="lib-mini"><div className="lib-mini-img">{x.url ? <img src={x.url} alt="" /> : <ImageIcon size={16} />}</div><span className="xs ellipsis">{x.name}</span></div>
-              ))}
-              <button type="button" className="lib-mini lib-mini-add" onClick={() => upScene.current?.click()}><Plus size={16} /><span className="xs">加场景</span></button>
-            </div>
-          </section>
-          <section className="lib-block">
-            <div className="lib-block-h"><b>文案</b><Button size="sm" variant="ghost" onClick={() => { setForm({ name: '', text: '' }); setSc(true); }}>新增</Button></div>
-            <div className="lib-block-b col">
-              {(data.scripts || []).slice(0, 3).map((x) => <div key={x.id} className="row" style={{ gap: 8 }}><FileText size={13} className="faint" /><span className="grow sm ellipsis">{x.name}</span></div>)}
-              {!data.scripts?.length && <div className="xs faint">还没有文案</div>}
-            </div>
-          </section>
-        </div>
         <div className="lib-grid">
-          <AddCard icon={UserRound} label="加一个人物" hint="自拍视频 → 本人认证 → 定制声音" onClick={() => setPer(true)} />
+          <AddCard icon={UserRound} label="加一个人物" hint="照片或 5 秒说话视频 → 定制声音" onClick={() => setPer(true)} />
           {data.persons.map((x) => { const vi = verifyInfo(x); return (
             <Card key={x.id}>
-              <div className="lib-th">{x.images?.[0] ? <img src={x.images[0].url} alt="" /> : <UserRound size={20} />}</div>
+              <div className="lib-th">{x.images?.[0] || x.cover ? <img src={x.images?.[0]?.url || x.cover} alt="" /> : <UserRound size={20} />}</div>
               <div className="lib-n ellipsis">{x.name}</div>
               <div className="row xs" style={{ gap: 6, marginTop: 2 }}>
                 {vi.ok ? <Tag tone="easy"><Check size={11} />已认证</Tag> : <Tag tone={vi.tone}>{vi.tag}</Tag>}
@@ -176,7 +136,7 @@ export default function Library() {
               <div className="lib-acts">
                 {vi.action && <AsyncButton size="sm" onClick={async () => { try { await act(x); } catch (e) { toastError(e); } }}>{vi.label}</AsyncButton>}
                 <Button size="sm" variant="ghost" onClick={() => setEditPer(x)}>编辑</Button>
-                <Button size="sm" variant="ghost" onClick={async () => { if (!window.confirm(`删掉「${x.name}」？已经做过的作品不受影响。`)) return; await del(`/api/portraits/${x.id}`); toast({ kind: 'success', title: '已删除' }); load(); }}>删除</Button>
+                <Button size="sm" variant="ghost" className="lib-del" icon={Trash2} title="删除" aria-label="删除" onClick={async () => { if (!window.confirm(`删掉「${x.name}」？已经做过的作品不受影响。`)) return; await del(`/api/portraits/${x.id}`); toast({ kind: 'success', title: '已删除' }); load(); }} />
               </div>
             </Card>
           ); })}
@@ -196,7 +156,7 @@ export default function Library() {
               <div className="lib-acts">
                 {!s.desc && !s.recognizing && <AsyncButton size="sm" icon={Sparkles}
                   onClick={async () => { try { await post(`/api/scenes/${s.id}/recognize`); toast({ kind: 'success', title: '正在认这张图' }); setTimeout(load, 2500); } catch (e) { if (/余额/.test(e.message || '')) setPay(true); else toastError(e); } }}>认一下</AsyncButton>}
-                <Button size="sm" variant="ghost" onClick={async () => { if (!window.confirm('删掉这张场景图？@ 里也会一起消失。')) return; await del(`/api/scenes/${s.id}`); toast({ kind: 'success', title: '已删除' }); load(); }}>删除</Button>
+                <Button size="sm" variant="ghost" className="lib-del" icon={Trash2} title="删除" aria-label="删除" onClick={async () => { if (!window.confirm('删掉这张场景图？@ 里也会一起消失。')) return; await del(`/api/scenes/${s.id}`); toast({ kind: 'success', title: '已删除' }); load(); }} />
               </div>
             </Card>
           ))}
@@ -223,7 +183,7 @@ export default function Library() {
       ))}
 
       {tab === 'voice' && (!data.voices ? <Skeleton h={160} /> : (
-        <div className="lib-list">
+        <div className="lib-voices">
           {data.voices.map((v) => (
             <div key={v.id} className="lib-row">
               <span className="avatar" style={{ width: 34, height: 34 }}>{(v.name || '声')[0]}</span>

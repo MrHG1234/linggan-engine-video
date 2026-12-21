@@ -16,7 +16,7 @@ const MAX = 300;
 
 function RecentCard({ w }) {
   const nav = useNavigate();
-  const tone = w.status?.credits || w.status?.key === 'paused' ? 'gold' : w.status?.key === 'done' ? 'ok' : 'run';
+  const tone = w.status?.credits || w.status?.looks || w.status?.key === 'paused' ? 'gold' : w.status?.key === 'done' ? 'ok' : 'run';
   return (
     <button type="button" className="recent" onClick={() => nav(`/works/${w.id}`)}>
       <div className="vf recent-vf">
@@ -24,7 +24,7 @@ function RecentCard({ w }) {
       </div>
       <div className="grow" style={{ minWidth: 0 }}>
         <div className="recent-t ellipsis">{w.name}</div>
-        <div className={`recent-s ${tone} ellipsis`}>{w.status?.key === 'making' && !w.status?.credits ? <span className="spin" /> : null}{w.status?.text}</div>
+        <div className={`recent-s ${tone}`}>{w.status?.key === 'making' && !w.status?.credits && !w.status?.looks ? <span className="spin" /> : null}<span className="ellipsis">{w.status?.text}</span></div>
       </div>
     </button>
   );

@@ -3,7 +3,7 @@
 // 花钱的生成都在这里之后（形象预览开关默认关；开着时 @ 了人/货会在看完原视频后提前生成）。
 import { ERR } from '@lj/shared';
 import { NonRetryableError } from '../queue/index.js';
-import { latestScript } from './script.js';
+import { latestScript, ensureNoNarrationScript, narrationOf } from './script.js';
 
 const terminal = (st) => ['succeeded', 'failed', 'cancelled'].includes(st);
 
@@ -33,6 +33,44 @@ export function makeHandler(S) {
         ctx.progress(0.05, '正在看原视频');
         wait(3000, '等原视频处理好');
       }
+      // 1.5 变装视频（2026-12-17）：原片换了几套衣服，就要几件产品。
+      //     @ 的产品够 → 按顺序自动对好往下做（制作页上还能改）；不够 → 停在这里等客户补，做视频的钱一分没花。
+      {
+        const cur = S.project(pid);
+        const looks = cur.storyboard?.looks;
+        if (looks?.detected && !cur.look_map?.confirmedAt) {
+          const map = S.autoMapLooks(pid);
+          if (map) ctx.log(`这条视频换了 ${looks.items.length} 套衣服，已按你 @ 的顺序对好每套穿哪件`);
+          else {
+            const have = S.mentionedProducts(cur).length;
+            const need = looks.items.filter((x) => x.role !== '变装前').length;
+            if (!cur.settings.needLooks) {
+              S.patchSettings(pid, { needLooks: true });
+              S.notify(cur.account_id, { projectId: pid, kind: 'action', title: `这条视频换了 ${looks.items.length} 套衣服，你选了 ${have} 件`, body: '给每一套选好穿哪件再继续；还没开始做视频，不会扣做视频的积分。' });
+            }
+            ctx.progress(0.1, `等你给每套衣服选产品（需要 ${need} 件，已选 ${have} 件）`);
+            ctx.waitFor('looks');
+          }
+        }
+      }
+      // 1.6 卡点变装整条一次生成（2026-12-18 D94）：先出造型方案和每套一张定妆照，停下来等客户确认（可改提示词、单张重出），确认后才做视频
+      {
+        const cur = S.project(pid);
+        if (cur.storyboard?.outfitWhole && !cur.styling?.confirmedAt) {
+          const st = cur.styling;
+          const busy = S.db.get("SELECT id, status, error, error_code FROM jobs WHERE project_id=? AND type='styling' ORDER BY created_at DESC LIMIT 1", pid);
+          if (!st?.looks?.length || st.looks.some((x) => x.imageStatus === 'pending' || x.imageStatus === 'generating')) {
+            const fails = S.db.get("SELECT COUNT(*) n FROM jobs WHERE project_id=? AND type='styling' AND status='failed' AND created_at>?", pid, ctx.job.created_at).n;
+            if (busy?.status === 'failed' && !st?.looks?.length && fails >= 2) throw new NonRetryableError(busy.error_code || ERR.PROVIDER_ERROR, busy.error || '造型方案没做出来');
+            if (!busy || terminal(busy.status)) S.flow.styling(pid);
+            ctx.progress(0.1, '正在出造型方案和定妆照');
+            wait(5000, '出定妆照');
+          }
+          if (!S.project(pid).settings.needStyling) S.patchSettings(pid, { needStyling: true });
+          ctx.progress(0.12, '等你确认造型（定妆照）');
+          ctx.waitFor('styling');
+        }
+      }
       // 2. 形象预览：开关开着才出（点了开始制作即视为确认）；开关默认关，记成 skipped 直接往下走
       if (!S.cfg.lookbook?.enabled) {
         if (!['confirmed', 'skipped'].includes(p.lookbook?.status)) S.updateProject(pid, { lookbook: { ...S.project(pid).lookbook, status: 'skipped' } });
@@ -44,9 +82,13 @@ export function makeHandler(S) {
       }
       // 3. 文案（好了立即返回）
       if (!latestScript(S, pid)) { ctx.progress(0.15, '正在写文案'); const j = child('write_script'); if (!terminal(j.status)) wait(3000, '写文案'); }
-      // 4. 配音（好了立即返回）
+      // 4. 配音：只有「这条视频里真的有人讲话」才配音（2026-12-15）。
+      //    之前只看文案里有没有字，只有背景音乐的视频被 ASR 糊出一句话就会硬配音。
       const sc = latestScript(S, pid);
-      if (sc.lines.some((l) => l.text) && !sc.voice?.lines?.length) { ctx.progress(0.3, '正在配音'); const j = child('voice', { quiet: true }); if (!terminal(j.status)) wait(3000, '配音'); }
+      const noNarration = !narrationOf(S.project(pid).storyboard).present;
+      if (noNarration && sc.lines.some((l) => l.text)) {
+        ctx.warn('这条视频没有人讲话，跳过配音（成片只配背景音乐）');
+      } else if (!noNarration && sc.lines.some((l) => l.text) && !sc.voice?.lines?.length) { ctx.progress(0.3, '正在配音'); const j = child('voice', { quiet: true }); if (!terminal(j.status)) wait(3000, '配音'); }
       // 5. 一段一段做（每段直接出成片画面）
       ctx.progress(0.4, '正在一段一段做');
       const r = child('render', {}, `render`);

@@ -242,7 +242,7 @@ test('REVIEW4-4 M10：合成把实际用的音乐记进 renders.options.bgmUsed�
     try { await composeHandler(S).run(makeContext(queue, queue.get(job.id))); } catch (e) { assert.equal(e, STOP, e.message); }
     return JSON.parse(db.get('SELECT options FROM renders WHERE project_id=?', pid).options).bgmUsed;
   };
-  assert.equal(await run('prj_amb', sb('k/source.mp4'), { bgm: { mode: 'original' } }), 'ambient', '分轨没过检查：实际是节奏相近的');
+  assert.equal(await run('prj_amb', sb('k/source.mp4'), { bgm: { mode: 'licensed' } }), 'ambient', '客户明确选了节奏相近的');
   assert.equal(await run('prj_org', sb('k/bgm.m4a'), { bgm: { mode: 'original' } }), 'original');
   assert.equal(await run('prj_none', sb('k/bgm.m4a'), { bgm: { mode: 'none' } }), 'none');
 

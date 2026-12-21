@@ -3,9 +3,10 @@ import { makeOpenAICompatible } from './llm/openai-compatible.js';
 import { makeMockLLM } from './llm/mock.js';
 import { makeSeedance } from './video/seedance.js';
 import { makeKling } from './video/kling.js';
+import { makeHappyWan } from './video/happywan.js';
 import { makeMockVideo } from './video/mock.js';
 import { makeParaformer, makeVolcAsr, makeMockAsr } from './asr/index.js';
-import { makeVolcTts, makeAliyunTts, makeMockTts } from './tts/index.js';
+import { makeVolcTts, makeSeedAudioRef, makeAliyunTts, makeMockTts } from './tts/index.js';
 import { makeSeedream, makeMockImage, makeLipsync, makeVolcPortrait, makeMockPortrait, makeModeration, makeFaceDetector, makeAudioSeparation } from './misc/index.js';
 import { makeStorage } from './storage/index.js';
 import { makeRedfox } from './redfox/index.js';
@@ -25,16 +26,24 @@ export function makeProviders(cfg) {
     mock: () => makeMockLLM({ name: 'mock-vision' }),
   });
   const visionModel = cfg.vision.provider === 'doubao-vision' ? cfg.vision.doubaoModel : cfg.vision.model;
-  const videoTable = { seedance: () => makeSeedance(cfg), kling: () => makeKling(cfg), mock: () => makeMockVideo(cfg) };
+  const videoTable = { seedance: () => makeSeedance(cfg), kling: () => makeKling(cfg), happywan: () => makeHappyWan(cfg), mock: () => makeMockVideo(cfg) };
   const videoEngines = {};
-  for (const n of [...new Set([...cfg.video.providers, ...(cfg.video.klingEnabled ? ['kling'] : [])])]) videoEngines[n] = pick('视频', n, videoTable);
+  // happywan 只要配了专属域名就自动可用（不必写进 VIDEO_PROVIDERS），这样真人兜底随时能接上
+  const hwReady = !!(cfg.video.happywan?.baseUrl && cfg.video.happywan?.apiKey);
+  const wanted = [...new Set([...cfg.video.providers, ...(cfg.video.klingEnabled ? ['kling'] : []), ...(hwReady ? ['happywan'] : [])])];
+  for (const n of wanted) videoEngines[n] = pick('视频', n, videoTable);
   const storage = makeStorage(cfg);
   return {
     llm, vision, visionModel, storage,
     video: { engines: videoEngines, primary: videoEngines[cfg.video.providers[0]] || Object.values(videoEngines)[0], get: (n) => videoEngines[n] },
     image: pick('图像', cfg.image.provider, { seedream: () => makeSeedream(cfg), mock: () => makeMockImage() }),
     asr: pick('ASR', cfg.asr.provider, { paraformer: () => makeParaformer(cfg), volc: () => makeVolcAsr(cfg), mock: () => makeMockAsr() }),
-    tts: pick('TTS', cfg.tts.provider, { volc: () => makeVolcTts(cfg), aliyun: () => makeAliyunTts(cfg), mock: () => makeMockTts(cfg) }),
+    tts: (() => {
+      const t = pick('TTS', cfg.tts.provider, { volc: () => makeVolcTts(cfg), aliyun: () => makeAliyunTts(cfg), mock: () => makeMockTts(cfg) });
+      // 照参考声音念稿子（人物有说话视频，D96）：真实走 Seed-Audio-1.5；模拟环境用模拟男声
+      t.synthesizeRef = t.name === 'mock' ? ({ text, speed }) => t.synthesize({ text, voice: 'mock-male', speed }) : makeSeedAudioRef(cfg);
+      return t;
+    })(),
     lipsync: makeLipsync(cfg),
     portrait: pick('人像库', cfg.portrait.provider, { volc: () => makeVolcPortrait(cfg), mock: () => makeMockPortrait(cfg) }),
     moderation: makeModeration(cfg),

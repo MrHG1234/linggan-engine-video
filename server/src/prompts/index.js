@@ -278,6 +278,8 @@ ${persona({ industry, goal, brief })}
   "productDesc": "画面中产品的样子（若可见），便于换成客户产品时对位",
   "faceVisible": true,
   "facePosition": "人脸大致位置，如：画面上方居中；无人脸填空字符串",
+  "outfit": "主要人物身上的整套穿搭，一句话：颜色+款式+材质（如：米白针织开衫+蕾丝长裙）；画面里没有人物就填空字符串",
+  "outfitChangeInShot": false,
   "textOverlay": "画面上的花字/字幕内容合在一起，没有就空字符串",
   "texts": [ { "text": "屏幕上的一处文字，逐字照抄", "box": { "x": 0.1, "y": 0.05, "w": 0.8, "h": 0.07 }, "style": "标题|字幕|标签|价格|其他", "frames": ["first"] } ],
   "lighting": "光线与色调，一句话",
@@ -321,13 +323,50 @@ ${persona({ industry, goal, brief })}
     },
   },
 
+  looks: {
+    title: '看穿搭（变装视频：一共换了几套衣服、每套出现在哪）',
+    customerLabel: '看原视频',
+    source: '新增（2026-12-17）：卡点变装视频原片有好几套衣服，客户只给一件产品时成片看不出换装。先把原片的衣服按套分好，再让客户逐套指定穿哪件。时间范围由代码按镜头推算，不用 AI 报的秒数',
+    model: 'VISION_MODEL（默认 qwen3.7-plus）',
+    build({ title, music, durationSec, shotCount, outfits = [], labels = [] }) {
+      const system = `你是短视频服装编导。你会收到同一条视频里按时间顺序排列的若干张画面，每张前面有标注「#镜头号 时间」。
+请判断视频里的主要人物一共穿了几套不同的衣服（一套 = 一身完整穿搭），并把每张图归到其中一套。
+判断口径：
+- 只看主要人物身上的衣服（上装、下装、外套、连衣裙）；发型、妆容、首饰、发饰、光线、角度、远近的变化都不算换装。
+- 加上或脱掉外套、披肩、开衫这类罩在外面的衣服，整体造型明显变了，算换了一套（比如前几秒裙子外面披着白色毛绒披肩，后面脱掉只穿裙子 = 两套）。
+- 同一件衣服在不同光线、不同角度下仍是同一套；颜色或款式明显不同才算不同的套。
+- 看不清人、或人不在画面里的图，归到前后相邻图的那一套，并把它的标注写进 unsure。
+- role：明显是「变装前」的普通状态（睡衣、居家服、旧衣服、没打扮的状态）标「变装前」；被重点展示、像在卖的标「主推」；其他标「搭配展示」。
+- kind：节拍上一下一下切换的标「卡点变装」；只有前后两种状态对比的标「前后对比」；一件一件展示不同款的标「多款展示」；全程只有一套标「无」。
+- confidence 是你对「这条视频确实换了衣服、分组也对」的把握（0~1）。
+
+输出 JSON（不要多余文字）：
+{
+  "isOutfitChange": true,
+  "kind": "卡点变装|前后对比|多款展示|无",
+  "confidence": 0.0,
+  "looks": [ { "id": 1, "desc": "颜色+款式+材质，一句话", "role": "变装前|主推|搭配展示" } ],
+  "frames": [ { "label": "#3 8.4s", "look": 1 } ],
+  "unsure": ["#5 12.0s"]
+}
+frames 必须覆盖给你的每一张图，label 原样照抄图前的标注；looks 的 id 从 1 开始，按第一次出现的先后编号。`;
+      const user = `对标视频：「${title || ''}」；音乐：${music || '未知'}；时长 ${Number(durationSec || 0).toFixed(1)} 秒；共 ${shotCount} 个镜头。
+逐镜头穿搭描述（逐镜头看画面时记下的，仅供参考，以图为准）：
+${outfits.map((x) => `#${x.index} ${x.start.toFixed(1)}-${x.end.toFixed(1)}s：${x.outfit || '（没看到人）'}`).join('\n') || '（无）'}
+图依次是：${labels.join('、')}`;
+      return { system, user };
+    },
+  },
+
   analysis: {
     title: 'AI 拆解汇总（钩子、节奏、结构、分镜、为什么火）',
     customerLabel: '看原视频',
     source: 'agents.js generateOriginal() 环节 7「系列蓝图概览」systemPrompt（第 900 行起）：0 商业目标适配度 / 1 图与图的关系 / 2 统一风格锚 / 3 每张原图的角色 → 改为视频的钩子/节奏/结构/每镜头作用',
     model: 'LLM_ANALYSIS_MODEL（默认 qwen-plus）',
-    build({ goal, item, shots, transcript }) {
+    build({ goal, item, shots, transcript, durationSec, speechDet, looks = null }) {
       const g = goalOf(goal);
+      // 总时长优先用真实探测值（item.durationSec 是抖音页面上的整数秒，常与文件不一致）
+      const total = Number(durationSec) > 0 ? Number(durationSec) : Number(item?.durationSec) || (transcript?.length ? transcript[transcript.length - 1].end : 0);
       const system = `你是资深抖音短视频编导 + 投放策略师。你的任务是「先整体理解，再拆解」，把一条爆款视频拆成可以几乎一比一照着替换的结构（场景、人物、产品换成客户的），而不是复述内容。
 本次客户的商业目标：${g.bizGoalText}
 
@@ -335,17 +374,32 @@ ${persona({ industry, goal, brief })}
 【0. 商业目标适配度】这条视频的结构是否适配客户目标，替换时在哪些镜头体现卖点/钩子/引导。
 【1. 钩子】前 3 秒用了什么钩子（画面 + 台词），为什么能留人。
 【2. 节奏】镜头数、平均镜头时长、切换节奏、信息密度的变化，哪里加速、哪里停留。
-【3. 结构】按时间顺序把整条视频分成几个段落（如：钩子 → 痛点 → 展示 → 卖点 → 引导），每段对应哪些镜头。
+【3. 结构】按时间顺序把整条视频切成几个「内容段落」，每段是一个独立的表达任务（如：钩子 → 痛点 → 展示 → 卖点 → 引导）。
 【4. 每个镜头的作用】逐镜头一句话：它在整条视频里承担什么作用。
 【5. 为什么火】综合数据、评论信号、内容本身，给出 2~4 条最关键的原因。
 【6. 统一风格锚】主色调、光线、构图语言、氛围（替换时所有镜头共享）。
 【7. 替换建议】换成客户的场景、人和产品时，哪些必须一比一保留、哪些要换、哪些镜头替换风险高。
 
+【结构必须带时间（最重要）】
+- 每一段必须给出 start / end（秒，保留 1 位小数），覆盖 0 到 ${total.toFixed(1)} 秒全程，段与段首尾相接：上一段的 end 就是下一段的 start，最后一段的 end 必须等于 ${total.toFixed(1)}。
+- 边界要落在「语义转折点」上：口播说完一件事、话锋一转、开始展示产品的地方。口播里给了逐句时间戳，优先用某一句话的结束时间当边界。
+- 不要在句子中间切。一句口播横跨两段含义时，按它主要归属放。
+- 单镜头视频（全程一个机位没有切镜）也要按内容切段，不要因为「镜头没变」就只给一段，也不要用 shotIndexes 代替时间范围。
+- 段数按内容定：短视频通常 3~6 段；每段 4~30 秒（视频模型要求的最短/最长）。若某段超过 30 秒，就在该段内部最合适的句子处再分开，part 可以在原名后加序号区分（如「产品展示1」「产品展示2」）。
+- part 用 2~6 个字的中文短标签（钩子 / 痛点 / 产品展示 / 卖点证明 / 信任背书 / 引导下单 等），purpose 一句话说这段要达成什么。
+
+【8. 有没有人说话（先判这个）】看口播转写和逐镜头画面，判断这条视频里到底有没有人在讲话。
+- 没有人在讲话（只有背景音乐 / 音效 / 卡点音乐）→ hasSpeech=false。这种情况下口播转写里出现的那点文字几乎都是音乐糊出来的、或者歌词，不代表有人在说。
+- 背景音乐里**唱的歌词**也不算口播 → hasSpeech=false：押韵、诗词化、古风、意象堆叠（「满地残花」「奈何桥畔」这类）、一句拖得很长、每秒只有两三个字，都是在唱，不是在说；画面里人物对着镜头摆姿势、对口型唱也一样。
+- 确实有人口播（对镜头讲话、旁白配音，说的是大白话、在介绍或讲事情）→ hasSpeech=true。
+- 拿不准时：如果那几句话说得断断续续、前后不连贯、和产品/内容没关系，就按「没有口播」判（客户宁可成片只配音乐，也不要有硬塞的配音）。
+
 输出 JSON（不要多余文字）：
 {
+  "narration": { "hasSpeech": true, "reason": "一句话说明判断依据" },
   "hook": { "text": "开头台词或花字", "visual": "开头画面", "type": "提问|反常识|对比|痛点|结果前置|悬念|其他", "why": "为什么能留人" },
   "rhythm": { "shotCount": 0, "avgShotSec": 0, "description": "节奏描述" },
-  "structure": [ { "part": "钩子", "shotIndexes": [0], "purpose": "这一段的作用" } ],
+  "structure": [ { "part": "钩子", "start": 0.0, "end": 4.2, "shotIndexes": [0], "purpose": "这一段的作用" } ],
   "shotRoles": [ { "index": 0, "role": "这个镜头的作用" } ],
   "whyViral": ["原因1", "原因2"],
   "styleAnchor": { "color": "", "lighting": "", "composition": "", "mood": "" },
@@ -353,7 +407,11 @@ ${persona({ industry, goal, brief })}
   "replicateAdvice": { "keep": ["必须保留"], "swap": ["可以换"], "risky": ["风险镜头及原因"] }
 }`;
       const s = item?.stats || {};
-      const user = `对标视频：「${item?.title || item?.desc || ''}」\n作者：${item?.author?.nickname || ''}；音乐：${item?.music?.title || ''}；数据：${s.likes ?? '?'} 赞 · ${s.comments ?? '?'} 评 · ${s.shares ?? '?'} 转 · ${s.collects ?? '?'} 藏；时长 ${item?.durationSec ?? '?'} 秒\n${item?.commentText ? `评论区信号：${String(item.commentText).slice(0, 300)}\n` : ''}\n逐句口播（带时间）：\n${(transcript || []).map((t) => `[${t.start.toFixed(1)}-${t.end.toFixed(1)}] ${t.text}`).join('\n') || '（无口播）'}\n\n逐镜头视觉标注：\n${shots.map((x) => `#${x.index} ${x.start.toFixed(1)}-${x.end.toFixed(1)}s ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}｜口播：${x.speech || '无'}`).join('\n')}`;
+      // 规则先判过一次（说了多久、说得多密）：AI 可以参考，但最终以画面 + 语义为准
+      const speechHint = speechDet
+        ? `\n转写密度参考：识别到 ${speechDet.sentences ?? 0} 句、覆盖全片约 ${Math.round((speechDet.coverage || 0) * 100)}%、每秒约 ${speechDet.charsPerSec ?? 0} 字（规则初判：${speechDet.present ? '像有人口播' : '不像口播，更像音乐里的声音'}）。这只是一个参考，请结合画面自己判断。\n`
+        : '\n';
+      const user = `对标视频：「${item?.title || item?.desc || ''}」\n作者：${item?.author?.nickname || ''}；音乐：${item?.music?.title || ''}；数据：${s.likes ?? '?'} 赞 · ${s.comments ?? '?'} 评 · ${s.shares ?? '?'} 转 · ${s.collects ?? '?'} 藏；时长 ${total.toFixed(1)} 秒（以实际文件为准）\n${item?.commentText ? `评论区信号：${String(item.commentText).slice(0, 300)}\n` : ''}${speechHint}\n逐句口播（带时间）：\n${(transcript || []).map((t) => `[${t.start.toFixed(1)}-${t.end.toFixed(1)}] ${t.text}`).join('\n') || '（无口播）'}\n\n逐镜头视觉标注：\n${shots.map((x) => `#${x.index} ${x.start.toFixed(1)}-${x.end.toFixed(1)}s ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}｜口播：${x.speech || '无'}`).join('\n')}${looks?.detected ? `\n\n【换装】这是一条${looks.kind || '变装'}视频，原片人物一共穿了 ${looks.items.length} 套衣服（${looks.items.map((x) => `第${x.id}套：${x.desc}`).join('；')}），在 ${looks.changes.map((c) => `${c.at.toFixed(1)}s`).join('、')} 换装。段落边界必须包含这些换装时刻，同一段里不要出现两套衣服（某一套连续出现不到 4 秒的除外）。` : ''}\n\n请先判断这条视频有没有人在说话（narration），再把整条视频（0~${total.toFixed(1)} 秒）切成内容段落，每段给出 start / end。`;
       return { system, user };
     },
   },
@@ -385,8 +443,8 @@ ${persona({ industry, goal, brief })}
       ].filter(Boolean).join('；');
       const prompt = [
         refs ? `${refs}。` : '',
-        `生成一张竖版 9:16 写实照片，几乎一比一还原对标画面的构图和动作：${shotDesc || '人物自然地佩戴/手持产品，面向镜头'}。场景换成同类型、氛围相近的场景（不是原样照搬）。`,
-        hasPerson ? '人物的五官、脸型、发型、肤色、体型必须与参考人物一致，一眼能认出是同一个人。' : `客户没有指定人物：换成同气质、同年龄段、但长相明显不同的另一个人${personText ? `（${personText}）` : ''}，不能是对标画面里的人。`,
+        `生成一张竖版 9:16 写实照片，几乎一比一还原对标画面的构图和动作：${shotDesc || '人物自然地佩戴/手持产品，面向镜头'}。场景换成与对标画面同类型、氛围相近的场景。`,
+        hasPerson ? '人物的五官、脸型、发型、肤色、体型必须与参考人物一致，一眼能认出是同一个人。' : '客户没有指定人物：保留对标画面里的人物（长相、发型、体型不变）。',
         hasProduct ? `产品样子硬性还原：款式、形状、颜色、材质、纹理、比例 100% 忠实于产品参考图，只可换展示角度，绝对不可改样子。${attrs ? `不可变属性：${attrs}。` : ''}` : `客户没有提供产品图：把画面里的「${productName}」换成同品类、外观明显不同的近似款（颜色、纹样、细节要有区别）。`,
         '价值敏感类目（珠宝/玉石/文玩）：不得改色、不得美化成更绿/更透/更无瑕，不得改变瑕疵、珠数、尺寸；不得新增文字或 LOGO。',
         '物理正确：头颈肩躯干四肢比例自然，手指数量与关节正常，佩戴位置与遮挡关系真实。',
@@ -401,19 +459,19 @@ ${persona({ industry, goal, brief })}
   segmentContract: {
     title: '逐段替换要求 + 视频编辑指令（每段直接出成片画面）',
     customerLabel: '分段制作',
-    source: 'agents.js generateOriginal() 环节 8「对标替换通用原则」八条（换壳不换魂 / 人物表现照原图 / 产品样子硬性还原 / 没指定的也要换 / 页面逻辑保留 / 氛围忠实还原 / 只变换不创造）+ 修改合同字段（preserve/change/existing_objects/allowed_additions/edit_prompt）；视频指令格式来自参考代码 build_payloads.py / run_A.py；老板决策：优先级改为 合规 > 替换规则 > 补充需求，场景换成相近场景；2026-12-08 拍板 P5/P7：去掉小样→高清两跑；加全片自洽',
+    source: 'agents.js generateOriginal() 环节 8「对标替换通用原则」八条 + 修改合同字段（preserve/change/existing_objects/allowed_additions/edit_prompt）；编辑 Prompt 结构参考 infinite-canvas 的 Seedance 2.5 prompt optimizer skill（sd25-pe：编辑任务必须唯一母版 + 范围闭环 + 时间线继承 + 逐份素材职责）；老板决策：优先级改为 合规 > 替换规则 > 补充需求，场景换成相近场景；2026-12-08 拍板 P5/P7：去掉小样→高清两跑；加全片自洽',
     model: 'LLM_SCRIPT_MODEL（默认 qwen-plus）',
-    build({ productName, immutable, segments, hasPerson, personText, styleAnchor, brief, hasProductRefs = true }) {
+    build({ productName, immutable, segments, hasPerson, personText, styleAnchor, brief, hasProductRefs = true, hasSceneRef = false, sceneKeep = false }) {
       const system = `${BASE_PROMPT}
 
 ${PRIORITY}
 
-你是视频替换的「分段替换要求」撰写人。你会收到对标视频的逐段分镜，每段要交给视频编辑模型（以该段原视频为参考视频，做「编辑」而不是重新生成）。请为每一段写一份替换要求，并写出可直接交给视频编辑模型的中文指令。
+你是视频替换的「分段编辑要求」撰写人。你会收到对标视频的逐段分镜，每段交给视频编辑模型做「视频编辑」（以该段原视频为唯一编辑母版，编辑而不是重新生成）。请为每一段写一份替换要求，并写出该段「编辑目标」的中文正文。
 每一段会直接生成成片用的画面（不再有低清小样，也不会再升一次清晰度），客户满意后直接拼接成片，所以要写完整、写确定，不要留给模型自由发挥。
 
-【替换规则】几乎一比一还原：动作、运镜、构图、景别、节奏、光线、氛围、镜头逻辑都照原片；只做下面三件替换。
-1. 场景：换成差不多的场景——同类型、同氛围、布局相近（如「卧室梳妆台」→「另一间风格相近的卧室梳妆台」），不是原样照搬，也不要换成完全不同的地方。
-2. 人物：${hasPerson ? '换成客户的参考人物——五官/发型/肤色/体型像参考人物' : `客户没有指定人物——换成「同气质、同年龄段、但长相明显不同的另一个人」${personText ? `，外貌：${personText}` : ''}`}；表情、口型、手势、姿势、角度、神态照原片演绎；整套妆造换成原片那套的同类近似款。
+【替换规则】几乎一比一还原：动作、运镜、构图、景别、节奏、光线、氛围、镜头逻辑都照原片；只做下面列出的替换（写着「保持原片」的就不换）。
+1. 场景：${hasSceneRef ? '换成客户背景参考图里的场景——空间、陈设、色调以参考图为准；人物站位、机位、光线方向照原片' : sceneKeep ? '客户要求保持原片的背景不变' : '客户没有给背景图——换成与原片同类型、氛围相近、布局相近的场景（不是原样照搬，也不要换成完全不同的地方）'}。
+2. 人物：${hasPerson ? `换成客户的参考人物——五官/发型/肤色/体型像参考人物${personText ? `，外貌：${personText}` : ''}；整套妆造换成原片那套的同类近似款` : '客户没有指定人物——保留原片里的人物（长相、发型、体型、妆造都不变）'}；表情、口型、手势、姿势、角度、神态照原片演绎。
 3. 产品：${hasProductRefs ? '换成客户的产品——款式/形状/颜色/材质/纹理/比例 100% 忠实参考图；展示角度、手持方式、佩戴位置照原片。换角度可以，换样子绝对不行' : `客户没有提供产品图——把原商品换成同品类、外观明显不同的近似款「${productName}」（颜色、纹样、细节要有区别）`}。
 4. 镜头逻辑保留：特写还是特写、手部展示还是手部展示、对比镜头还是对比镜头。
 5. 只替换，不凭空创造：不加原片没有的人、物、文字、LOGO；原片里的花字字幕一律去掉（成片的字幕和花字后期按全片统一样式另加）。
@@ -422,6 +480,17 @@ ${PRIORITY}
 
 【产品属性保真（珠宝/玉石/文玩）】色根、棉、纹理、裂、包浆、珠数、宝石数量、尺寸、金属颜色、LOGO 一律不得改变或美化。
 
+【编辑 Prompt 的写法与边界（Seedance 2.5 视频编辑）】
+代码会把你的 edit_prompt 包进固定的六段式模板（【编辑目标】【原视频职责】【参考素材职责】【编辑对象与范围】【时间线继承】【保持一致】），所以你只需要写好「编辑目标」这一段的正文，不要自己写段落标题。要求：
+- 以「编辑@视频1，只……」「编辑@视频1，把……」开头，只写对 @视频1 的编辑/替换/保持，不写「生成一段新视频」「参考@视频1的运镜/风格」（会被判成参考生视频，不是编辑）。
+- 写清：本段要改的原对象 → 目标对象（人物、商品、场景各是什么）；必须保留的动作、运镜、构图、景别、光线、镜头逻辑；产品的不可变属性；哪些原片内容保持原样。
+- 【每段只写本段的事】每段的编辑目标要针对这一段的具体画面内容（见下方分镜），不要写成放之四海皆准的套话。同一段里人物、产品、场景都在时，也要把本段特有的动作/时点/数量写进去，让这一段的指令和别的段不一样。
+- 【按结构角色侧重】如果给了「结构角色 / 这一段要达成」，就按它的侧重写：钩子段把最抓人的那一两个动作和表情保到位；展示段把产品的展示角度和手部动作写细；卖点段把对比/细节特写的关键帧写清；引导段保持视线方向和画面留白。但**不要**在画面里加任何文字或引导语（文字后期另加）。
+- 需要点名参考图时，用占位符：{{PERSON_REFS}}（人物参考图编号）、{{PRODUCT_REFS}}（产品参考图编号）、{{RELAY_REF}}（上一段末帧参考图编号）；没有对应参考图就省略那个分句，不要自己编号。
+- 只写可观察的画面内容（动作、机位、景别、光线、遮挡、时点、数量、空间关系）；不写时长/画幅/分辨率/帧率等提交参数，不写分析过程、模型版本或理由。
+- 不承诺逐帧或像素级一致（写「几乎一比一还原」）；不凭空添加原片没有的人、物、文字、LOGO；不出现原产品、原人物残影。
+- 每段只写一个目标段，用中文；不要输出 JSON 以外的任何文字。
+
 【客户补充需求】${brief || '（无）'}——在不违反合规红线和替换规则的前提下落实。
 
 输出 JSON（不要多余文字）：
@@ -429,17 +498,172 @@ ${PRIORITY}
   "segments": [
     {
       "index": 0,
+      "original_objects": ["原片本段可见主体类别（人物/道具/背景），用于编辑对象盘点"],
       "preserve": "一比一保留的：动作、运镜、构图、景别、节奏、光线、镜头逻辑",
-      "change": "替换的：场景换成什么样的相近场景、人物换成谁、产品换成什么",
+      "change": "替换的：场景（换成背景参考图 / 保持原片）、人物（换成谁 / 保持原片）、产品换成什么",
       "existing_objects": ["原片已有、换成同类近似款保留的物件"],
       "remove": ["要去掉的：花字字幕、贴纸、原产品残影等"],
-      "edit_prompt": "交给视频编辑模型的中文指令：以「严格编辑@视频1」开头，写清人物替换为@图片…中的同一个人、商品替换为@图片…中的${productName}、场景换成哪种相近场景，以及一比一保留的部分和产品不可变属性"
+      "edit_prompt": "「编辑目标」正文（不要段落标题、不要「严格编辑@视频1：」前缀）：以「编辑@视频1，只……」「编辑@视频1，把……」开头，写清本段要改的原对象→目标对象（人物用{{PERSON_REFS}}、产品用{{PRODUCT_REFS}}、上一段末帧用{{RELAY_REF}}）、${productName}的不可变属性，以及几乎一比一保留的动作/运镜/构图/景别/节奏/光线/镜头逻辑"
     }
   ]
-}
-edit_prompt 里用占位符 {{PERSON_REFS}} 表示人物参考图编号、{{PRODUCT_REFS}} 表示产品参考图编号、{{RELAY_REF}} 表示上一段末帧参考图编号（没有就会被替换为空），不要自己编号。`;
-      const user = `客户产品：${productName}\n不可变属性：${immutableText(immutable) || '（未填写）'}\n${brief ? `补充需求：${brief}\n` : ''}${styleAnchor ? `统一风格锚：${JSON.stringify(styleAnchor)}\n` : ''}\n逐段分镜：\n${segments.map((s) => `【段 ${s.index}】${s.start.toFixed(1)}-${s.end.toFixed(1)}s（${s.duration.toFixed(1)} 秒）\n${s.shots.map((x) => `  镜头#${x.index} ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}${x.vision?.productDesc ? `；原产品：${x.vision.productDesc}` : ''}${x.vision?.textOverlay ? `；花字：${x.vision.textOverlay}` : ''}`).join('\n')}`).join('\n')}`;
+}`;
+      const anyLooks = (segments || []).some((s) => Array.isArray(s.looks) && s.looks.length);
+      const user = `客户产品：${productName}\n不可变属性：${immutableText(immutable) || '（未填写）'}\n${brief ? `补充需求：${brief}\n` : ''}${styleAnchor ? `统一风格锚：${JSON.stringify(styleAnchor)}\n` : ''}${anyLooks ? `\n【这是一条变装视频】原片里人物换了好几套衣服，每段后面写了「穿搭」：这一段每个时间段原片穿的是什么、要换成客户的哪件产品。每段的替换要求以它自己的穿搭为准，不要把别的段的产品写进来；写「保持日常穿着」的时间段不换成客户产品，只换成同类近似款。\n` : ''}\n逐段分镜：\n${segments.map((s) => `【段 ${s.index}】${s.start.toFixed(1)}-${s.end.toFixed(1)}s（${s.duration.toFixed(1)} 秒）${s.part ? `｜结构角色：${s.part}` : ''}${s.purpose ? `｜这一段要达成：${s.purpose}` : ''}${lookLine(s.looks)}\n${s.shots.map((x) => `  镜头#${x.index} ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}${x.vision?.productDesc ? `；原产品：${x.vision.productDesc}` : ''}${x.vision?.textOverlay ? `；花字：${x.vision.textOverlay}` : ''}`).join('\n')}`).join('\n')}`;
       return { system, user };
+    },
+  },
+
+  // ————————————————————————————————————————————————————————————————
+  outfitStyling: {
+    title: '卡点变装造型方案（近似背景 / 开头新动作 / 每套的发型妆容发饰鞋子）',
+    source: '2026-12-18 用户验收：卡点变装整条一次生成，只换开头动作、衣服妆造、背景细节，其余照原片；背景要「近似原视频」、不要换装修风格',
+    model: 'VISION_MODEL',
+    customerLabel: '造型方案',
+    build({ title = '', looks = [], firstChange = 4 }) {
+      const system = `你是短视频卡点变装的造型师兼导演。附图是原视频的两帧：第一张是开头画面，第二张是第一次转场前的画面。原视频${title ? `「${title}」` : ''}：人物先在画面里待一段（0~${Number(firstChange).toFixed(2)}秒），之后每次转场就换一套衣服，节奏快、很有态度。
+现在要按原视频一模一样的镜头、构图、走位、节奏和转场重拍一条，只换三样：开头动作、每套的衣服和妆造、背景的细节。请你写：
+1. scene：背景要「近似原视频」——空间结构、门窗和家具的位置、整体明暗和色调都保持和原视频一样，只改 2~4 处表面细节（例如墙面换成相近的颜色、地面换成相近的材质或纹理、门或柜子换一种相近的颜色、小摆件换成别的小物件）。不要换装修风格，不要改门洞或家具的形状，不要加大件东西。用一句话写清楚改哪几处、改成什么。
+2. opening：重新编 0~${Number(firstChange).toFixed(2)} 秒的人物动作（不要照原视频的动作），符合原视频的风格和气质；机位和景别不动，人物在画面中的位置范围也和原视频一样；动作结束时人物停在第一次转场前那一帧里人物所在的位置（远近和大小都和那一帧一样，那一帧人在远处就停在远处）、面向镜头，方便接上第一次转场。写成一段具体的动作描述（分 2~3 个动作，带大概时间点）。
+3. looks：给清单里每一套配造型：发型（hair）、妆容（makeup）、发饰和首饰（accessories）、鞋子（shoes），要和这套衣服的风格匹配（例如旗袍配盘发 / 发簪 / 珍珠、红唇；西装配利落发型；夹克牛仔配高马尾），整条视频是同一个人、气质统一；相邻两套的造型要有明显变化，让每次卡点都有冲击力；发型变化要合理（同一个人的头发可以盘起、扎起或放下）。「变装前」那套照原视频的日常风格。
+所有文字都直接描述，不要用「图1」「图2」「第二张图」这种说法指代画面或位置（视频模型那边的图片编号是另一套，会看错）：位置写成具体的地方，例如「走廊口正中」「门框右侧」。
+只输出 JSON：{"scene":"…","opening":"…","looks":[{"lookId":1,"hair":"…","makeup":"…","accessories":"…","shoes":"…"}]}`;
+      const user = '每套衣服：\n' + (looks || []).map((l) => `lookId ${l.lookId}（${l.time}秒${l.role ? `，${l.role}` : ''}，原视频穿：${l.original}）→ 换成：${l.outfit}`).join('\n');
+      return { system, user };
+    },
+  },
+
+  // —— D98 口播作品「无字版 + 系统加字」 ——
+  overlayLocate: {
+    title: '看原视频：标出画面里后期加的字、标签、箭头、贴纸（类别和颜色）',
+    source: '2026-12-20 用户：口播类视频以后都生成无字版，字由系统照原片的位置样式加',
+    model: 'VISION_MODEL',
+    customerLabel: '看原视频',
+    build({ times = [] } = {}) {
+      const system = '你是视频画面文字和贴纸的定位工具，只输出 JSON。';
+      const user = `下面是竖屏短视频按时间截的几帧（${times.map((t) => `第 ${t} 秒`).join('、')}）。请把每一帧画面里「后期加上去的东西」逐条找出来：
+- 字幕（画面下方跟着说话的字）、标题、花字（大号艺术字）、产品标签（产品旁边的品牌 / 产品名小卡片，连同卡片里的小图标）、箭头、贴纸 / 表情、彩带纸屑（漫天飘的彩色碎片、礼花）。
+- 后期贴上去的产品照片 / 画中画小窗口单独标成「产品图」，不要标成贴纸或彩带。
+- 产品本身包装上印的字、衣服上的字、背景里的字不要。
+- 每条给：kind（字幕 / 标题 / 花字 / 标签 / 箭头 / 贴纸 / 彩带 / 产品图）、text（字的内容，箭头贴纸写空字符串）、box：[左, 上, 右, 下]，按整张图宽高归一化到 0~1000 的整数；color：字的主色（#RRGGBB）；stroke：描边颜色（#RRGGBB，没有就空字符串）。
+- 同一帧没有就给空数组。
+输出：{"frames":[{"t":秒数,"items":[{"kind":"","text":"","box":[0,0,0,0],"color":"","stroke":""}]}]}`;
+      return { system, user };
+    },
+  },
+  overlayOcr: {
+    title: '看原视频：逐帧读出画面里每行字的精确位置（专用 OCR）',
+    source: '2026-12-20 试做：通用视觉模型标的框偏差大，专用 OCR（qwen3.5-ocr）的框准',
+    model: 'OCR_MODEL',
+    customerLabel: '看原视频',
+    build() {
+      return { system: '你是 OCR。', user: '定位所有的文字行，并且以json格式返回旋转矩形([cx, cy, width, height], angle)的坐标结果。' };
+    },
+  },
+  productLocate: {
+    title: '成片：找出画面里正在展示的产品（箭头对准它）',
+    source: '2026-12-20 试做：箭头照原片位置会指空，要对准新片里的产品',
+    model: 'VISION_MODEL',
+    customerLabel: '合成成片',
+    build({ productName = '产品' } = {}) {
+      return { system: '只输出 JSON。', user: `找出画面里人物手上或手里正在展示的${productName}（或者装它的盒子）里最显眼的那一个，给出它的框 [左,上,右,下]，按整张图宽高归一化到 0~1000。没有就给 [0,0,0,0]。输出 {"box":[0,0,0,0]}` };
+    },
+  },
+  speechScene: {
+    title: '口播作品的相近背景（具体写出来，换成另一个地方）',
+    source: '2026-12-19 用户：背景换成相近场景（只写「相近」模型不换，要具体写清楚换成什么样的地方）',
+    model: 'VISION_MODEL',
+    customerLabel: '分段制作',
+    build() {
+      // 12-20 用户：背景要「近似原片」（上一版「明显是另一个地方」换掉了墙面、灯和陈设，看起来完全是另一个地方）
+      const system = `你是短视频的美术指导。附图是一条口播视频的画面。现在要重拍这条视频，背景要做成「和原视频近似」的场景：整体感觉几乎一样，只换几处小细节。
+请用一句话具体写出新背景，先写保留下来的大件和光线，再写换了哪几处小细节。要求：
+- 保留原视频的：场所类型和空间布局（人物身后的窗户、隔断、墙、门、柱子等在哪）、墙面颜色和材质、主色调和整体明暗、光源类型和光线方向（比如天花板条形灯、窗外自然光）、主要大件家具、背景虚化程度（原视频背景虚化就写「背景自然虚化」）；
+- 只换两三处小细节：墙上的装饰、桌上或架子上的小摆件、绿植的品种或位置，让人看得出不是同一个地方；
+- 不换墙面材质、不换灯的样式、不换成另一种房间；
+- 不要写人物和产品，不要写镜头，不要写字。
+只输出 JSON：{"scene":"…"}`;
+      return { system, user: '请写新背景。' };
+    },
+  },
+
+  speechSegPlan: {
+    title: '口播一段的字幕 / 花字 / 产品怎么换（照原片样式逐条写死，防乱码）',
+    source: '2026-12-19 用户：珠宝口播第 2 版效果（字幕花字逐条写原文、时间、原片样式；只说新口播；产品标签整个换掉）要写进线上流程、稳定产出',
+    model: 'VISION_MODEL',
+    customerLabel: '分段制作',
+    build({ segStart = 0, segEnd = 0, speech = '', intervals = [], others = [], product = null, oldProductHint = '', personWord = '人物' }) {
+      const iv = (intervals || []).map((x, i) => `${i + 1}. ${x.from.toFixed(2)}~${x.to.toFixed(2)} 秒（图「字幕段${i + 1}」）`).join('\n');
+      const system = `你是短视频口播的字幕花字编辑。附图是原视频这一段（原片 ${Number(segStart).toFixed(2)}~${Number(segEnd).toFixed(2)} 秒）的画面，每张图都标了它是哪一个「字幕段」或「整体」。这一段要重拍：${personWord}照原视频的动作开口说新的口播稿，字幕和花字要换成新内容，但样式、位置、出现方式都和原视频一模一样。请你：
+1. subtitles：看每个「字幕段」的图，读出原视频那一段的字幕原文（orig）和其中高亮的词（origHighlight，颜色或字号和其他字不一样的那几个字；没有就空）。相邻两个字幕段其实是同一条字幕（画面切了但字没变）就合并成一条，用 from / to 写它占了哪几个字幕段（编号从 1 开始）。然后把新口播稿按原视频字幕的节奏和长短拆成同样多条，每条写出新字幕（text）和要高亮的词（highlight，对应原视频高亮的位置：原视频那条高亮了产品名或成分，新的就高亮新产品的名字或卖点；原视频那条没高亮就空）。**所有新字幕按顺序拼起来必须和新口播稿一字不差**（标点可以去掉，不能加字、不能漏字、不能改字）。原视频这一段没有字幕就返回空数组。
+2. subtitleStyle：一句话写原视频字幕的样式（文字颜色、粗细、描边、有没有底框）；highlightStyle：一句话写高亮词的样式（颜色、字号比普通字大还是一样、粗细）；subtitlePos：字幕在画面里的位置（例如「整行居中，在画面约 78% 高度处」）。
+3. others：原视频这一段里字幕以外的文字（标题、花字、产品标签、贴纸上的字），逐条写：orig 原文、kind（标题 / 花字 / 产品标签 / 其他）、style（颜色、字号、描边、底色等一句话）、where（在画面哪里，例如「人物头部右上方」「产品旁边」）、from / to（相对这一段开头的秒数，大概即可）、action（keep 保留原文 / replace 改成新内容 / delete 去掉）和 text（replace 时的新文字）。规则：和原产品有关的（品牌名、产品名、成分、浓度、规格）一律改成新产品的名字或去掉，产品标签整个换成一行新产品名、原来的品牌名和小产品图标都不要（产品标签的 style 只写产品名那一行字的样式）；原视频没有字幕、只有标题花字的那一段（例如开头只有「哈喽！」标题），对应的口播不用再出字幕；和新口播对不上的口语花字去掉；通用的（例如「哈喽！」）保留原文。
+4. stickers：箭头、圈、表情、彩带这类不是字的贴纸和特效，一句话写怎么处理（例如「红色手绘箭头照原视频出现，指向手镯」）；时间用秒数写（例如「1.6 秒起」），不要写「字幕段几」（视频模型看不懂这个编号）；没有就空。
+5. oldProduct：原视频这一段里${personWord}手里或身上、要被换掉的产品是什么（例如「精华液瓶子」「精华液瓶子和包装盒」）；这一段没有产品就空。
+6. show：新产品在这一段怎么展示——动作和时机照原视频（原视频什么时候举起 / 拿出产品，新产品就在同一时刻展示），展示方式按新产品的类型来（例如首饰就戴在举起的那只手上、把手腕抬到镜头前；同类产品就照原视频的拿法）；没有产品就空。
+只输出 JSON：{"subtitles":[{"from":1,"to":1,"orig":"…","origHighlight":"…","text":"…","highlight":"…"}],"subtitleStyle":"…","highlightStyle":"…","subtitlePos":"…","others":[{"orig":"…","kind":"…","style":"…","where":"…","from":0,"to":1,"action":"keep","text":"…"}],"stickers":"…","oldProduct":"…","show":"…"}`;
+      const user = [
+        `新口播稿：「${speech}」`,
+        `原视频这一段的字幕段（代码按字幕区换字的那一帧量出来的，时间相对这一段开头）：\n${iv || '（没量到字幕切换，可能没有字幕）'}`,
+        `原视频这一段识别到的文字（参考，时间不准）：${(others || []).map((t) => `${t.style || ''}「${t.text}」`).join('；') || '无'}`,
+        product?.name ? `新产品：${product.name}${product.desc ? `（${product.desc}）` : ''}` : '这条视频没有要换的产品',
+        oldProductHint ? `原视频画面里的产品（参考）：${oldProductHint}` : '',
+      ].filter(Boolean).join('\n');
+      return { system, user };
+    },
+  },
+
+  speechReading: {
+    title: '口播读音提示（容易念错的地方标拼音）',
+    source: '2026-12-18 用户：口播类提示词让 LLM 把读音注入，写成拼音（视频模型照着念）',
+    model: 'LLM_SCRIPT_MODEL',
+    customerLabel: '分段制作',
+    build({ text = '', polyphones = [] }) {
+      const system = `你是普通话播音指导。下面是一段要让视频里的人物开口念出来的口播稿，视频模型会照着字念，容易念错。
+请挑出这段稿子里容易念错的地方，给出正确读音的拼音（带声调）：
+1. 多音字：按这句话的意思判断读音，例如「重庆」的「重」读 chóng、「行业」的「行」读 háng、「还是」的「还」读 hái、「长期」的「长」读 cháng、「睡觉」的「觉」读 jiào。只标真正容易念错的，常用字不会错的不标。
+2. 阿拉伯数字：按中文口语的念法写拼音，例如「22 到 23」→ èr shí èr dào èr shí sān；「2026年」→ èr líng èr liù nián；「17 个」→ shí qī gè；「140 多万」→ yì bǎi sì shí duō wàn；「五六个小时」这种汉字数字不用标。
+3. 百分号和符号：例如「5%」→ bǎi fēn zhī wǔ。
+4. 英文字母和缩写：逐个字母念的写大写字母、用空格隔开（「MCN」→ M C N）；按单词念的写英文原词。
+规则：text 必须是口播稿里原样出现的连续片段（一字不差，包括原来的空格和标点）；片段尽量短，只框住容易念错的那几个字（多音字带上前后一两个字好定位）；没有容易念错的就返回空数组；最多 12 处。
+另外，代码已经在稿子里点名了几处多音字（见下面「多音字」清单），**每一处都必须给出它在这句话里的读音**（只写这一个字的拼音，带声调）。
+要特别小心词语边界：比如「直播这行为什么做不大」里「行」是「这一行（行业）」的 háng，不是「行为」的 xíng；「长大」的「长」是 zhǎng；「还是」的「还」是 hái；「重新」的「重」是 chóng。按整句意思判断，不按单个词的习惯。
+只输出 JSON（不要多余文字）：{"chars":[{"n":1,"pinyin":"háng"}],"items":[{"text":"原文片段","pinyin":"带声调的拼音"}]}
+chars 写点名的多音字（n 对应清单编号，一处不漏）；items 写数字、符号、英文缩写以及清单之外你认为容易念错的地方。`;
+      const list = (polyphones || []).map((x) => `${x.n}.「${x.char}」在「${x.context}」里`).join('；');
+      return { system, user: `口播稿：${text}${list ? `\n多音字：${list}` : ''}` };
+    },
+  },
+
+  videoPromptOptimize: {
+    title: '视频提示词优化（草稿 + 对应引擎的 skill → 最终提交给视频模型的提示词）',
+    customerLabel: '分段制作',
+    source: '无对应灵感引擎条目（本项目新增，D83）：发给视频模型前，先把代码拼好的短草稿 + 引擎对应 skill 全文交给 LLM 优化。Seedance 用 infinite-canvas 的 seedance-prompt-optimizer（sd25-pe），HappyWan 用 zihao.skill（wan3-prompt-optimizer，万相 3.0 与 HappyWan 同一形态）',
+    model: 'LLM_PROMPT_OPT_MODEL（默认同 LLM_SCRIPT_MODEL）',
+    build({ draft = '', skillTitle = '', skillText = '', engineLabel = '视频模型', mode = '视频编辑', videoLabel = '@视频1', imageRoles = [], maxLen = 500, mustKeep = [] }) {
+      const labels = [videoLabel, ...imageRoles.map((r) => r.label)];
+      const roles = [`${videoLabel}：唯一母版视频，镜头、动作、神态、时长和画幅都以它为准`, ...imageRoles.map((r) => `${r.label}：${r.role}`)].join('\n');
+      const system = `你是视频生成提示词优化器。下面 <skill> 标签里是你必须遵循的完整技能说明「${skillTitle || '（运行时注入对应引擎的 skill 全文）'}」。按它的方法论、写法规则和自检清单，把用户给的「草稿提示词」优化成可以直接提交给 ${engineLabel} 的最终提示词。
+
+<skill>
+${skillText || '（运行时注入 skill 全文：Seedance → server/src/prompts/skills/seedance-prompt-optimizer.md；HappyWan → server/src/prompts/skills/wan3-prompt-optimizer.md）'}
+</skill>
+
+【本次任务的固定条件（高于技能里的通用流程；冲突时以这里为准）】
+1. 形态已确定：${mode}。素材已经上传好，不向用户提问、不要求确认，直接给出最终结果。
+2. 素材与职责（不能改）：
+${roles}
+   指代写法必须与草稿完全一致（${labels.join('、')}），不改写法、不改编号、不新增也不删掉编号。
+3. 产品外观只以参考图为准：不要用文字描述产品的颜色、款式、版型、长短、材质、图案或装饰细节；也不要描述${videoLabel}里原有人物的服装、配饰和道具外观（写进去会被模型当成要保留的内容）。
+4. 修改范围只限草稿里写到的替换项：不新增修改对象，不新增人物、道具、情节或台词；背景是保持还是更换，以草稿为准。
+5. 用正向的目标状态表达，删掉否定句和重复的话。
+6. 这是「改已有视频」，不是从零生成：**不要套用技能里的完整分镜模板**（【全局设定】【角色设定】【场景资产】【镜N】这类段落都不要），只取技能里关于精简、正向排除、素材指代、范围闭环、一致性声明的写法规则，输出一段连续的编辑指令（3～6 句）。
+7. 画面由${videoLabel}决定：不添加草稿里没有的画质、焦段、光圈、景深、虚化、布光、风格锚点等摄影参数；不写「像素级 / 逐帧一致」这类承诺。
+${mustKeep.length ? `8. 不写时长、画幅、分辨率、帧率等提交参数；不写逐镜时间戳（时间线由${videoLabel}继承）。这是口播视频：人物要在画面里开口说话、声音由视频模型生成，下面这些原文必须一字不改地保留在最终提示词里（包括引号里的口播稿，不增删、不改标点、不拆开）：${mustKeep.map((x) => `「${x}」`).join('、')}。` : `8. 不写时长、画幅、分辨率、帧率等提交参数；不写声音设计和台词（成片音轨后期另配）；不写逐镜时间戳（时间线由${videoLabel}继承）。`}
+9. 最终提示词为纯文本，不超过 ${maxLen} 字，越短越好（草稿已经能用，优化不是扩写）。
+
+只输出 JSON（不要多余文字）：
+{"prompt": "最终提示词", "notes": "一句话说明改了什么（这句不会发给视频模型）"}`;
+      return { system, user: `草稿提示词：\n${draft || '（示例）编辑@视频1，保持人物动作、神态、口型、镜头运动、构图、节奏和背景场景不变。将@图片1中的和田玉手镯替换进@视频1，换掉@视频1中原有的和田玉手镯。'}` };
     },
   },
 
@@ -449,13 +673,13 @@ edit_prompt 里用占位符 {{PERSON_REFS}} 表示人物参考图编号、{{PROD
     customerLabel: '分段制作',
     source: '基线版本-完整流程与提示词.md 环节 10「质检回看」systemPrompt（只对照流程找漏做/做错，不发表审美意见）；对照表改为视频：产品不可变属性、人脸一致、打码黑条、原产品残影、畸形/闪烁/乱码',
     model: 'VISION_QC_MODEL（默认 qwen3.7-plus）',
-    build({ productName, immutable, hasPerson, hasProduct = true, maskUsed, textMode = 'overlay', expectTexts = [] }) {
+    build({ productName, immutable, hasPerson, hasProduct = true, maskUsed, textMode = 'overlay', expectTexts = [], noProduct = false, keepOutfit = false, lookNote = '' }) {
       const system = `你是视频替换流程的质检员。你不是审美的裁判，也不发表个人意见。你唯一的工作是：拿着「对照表」逐项核对生成视频的抽帧，找出「流程要求做了、但成品里漏了或做错了」的地方，并打分。
 
 你会依次收到：${hasProduct ? '产品参考图（若干）、' : ''}${hasPerson ? '人物参考图（若干）、' : ''}生成视频的抽帧（按时间顺序，每张前有标注）。
 
 【对照表（唯一标准）】
-1. 产品还原：${hasProduct ? `画面中的产品必须是「${productName}」，款式/形状/颜色/材质/纹理/比例与参考图一致。不可变属性：${immutableText(immutable) || '（未填写，按参考图判断）'}。数量、颜色、LOGO 任一不符即为严重问题。` : `客户没有提供产品图：画面中的「${productName}」要完整、自然、前后帧一致（没有参考图可比，productScore 按完整度和一致性打）。`}
+1. 产品还原：${keepOutfit ? '这条作品不换产品，只换口播：人物的服装、配饰和手里的东西保持原视频的样子，各帧之间款式和颜色一致就算合格（productScore 按这个打）；衣服被换成别的款式或颜色即为问题。' : noProduct ? '这一段是变装前的状态，人物穿日常衣服，不展示客户产品：衣服完整、自然、前后帧一致就算合格（productScore 按这个打）；画面里不应出现原视频的那件衣服的明显残影。' : hasProduct ? `${lookNote ? `这一段人物按时间先后换装（${lookNote}），每个时间段分别对照对应的产品参考图。` : ''}画面中的产品必须是「${productName}」，款式/形状/颜色/材质/纹理/比例与参考图一致。不可变属性：${immutableText(immutable) || '（未填写，按参考图判断）'}。数量、颜色、LOGO 任一不符即为严重问题。` : `客户没有提供产品图：画面中的「${productName}」要完整、自然、前后帧一致（没有参考图可比，productScore 按完整度和一致性打）。`}
 2. 人脸一致：${hasPerson ? '人物要能一眼认出是参考图里的同一个人；各帧之间是同一个人。' : '各帧之间人物保持同一个人（客户未提供人物参考）。'}
 3. 打码黑条：画面里不得出现黑色长条/色块遮挡眼睛或脸部（${maskUsed ? '本段参考视频做过眼部打码，模型可能把黑条也画进成片，务必仔细检查' : '一般不会出现，但仍需检查'}）。出现即严重问题。
 4. 原产品残影：转场、叠化、运动模糊帧里不得残留原视频产品的影子或轮廓。出现即严重问题。
@@ -551,8 +775,9 @@ ${PRIORITY}
     source: '新增（补充说明 2 §5「字幕与花字要复刻」）；改写口径同 agents.js generateOriginal() 环节 8 第 8 条「文案逐句换表达」与替换规则；2026-12-08 拍板 P7：只管内容，样式全片统一',
     model: 'LLM_SCRIPT_MODEL',
     customerLabel: '分段制作',
-    build({ goal, brief, productName, sellingPoints, texts }) {
+    build({ goal, brief, productName, sellingPoints, texts, productNames = [] }) {
       const g = goalOf(goal);
+      const multi = (productNames || []).length > 1 ? `\n这是一条变装视频，先后展示客户的 ${productNames.length} 件产品：${productNames.join('、')}。花字可以分别点到它们，不要全部只写第一件。` : '';
       const system = `${BASE_PROMPT}
 ${PRIORITY}
 
@@ -563,7 +788,7 @@ ${PRIORITY}
 - delete：原作者的账号名、水印、价格/链接等无法核实或不该保留的；以及「字幕」类文字（成片会按新配音重新出字幕，原字幕一律 delete）。
 同一类文字（比如每段开头的小标题）前后说法要统一、像同一个人写的。
 遵守「${g.key}」的引导规则；不得出现广告法禁用词（最、第一、顶级、国家级、绝对、100% 等）和无法证实的功效。
-客户补充需求：${brief || '（无）'}——在不违反合规和替换规则的前提下落实。
+客户补充需求：${brief || '（无）'}——在不违反合规和替换规则的前提下落实。${multi}
 输出 JSON：{ "items": [ { "id": "原文字的 id", "action": "keep|replace|delete", "text": "成片里显示的文字（delete 时为空）" } ] }`;
       const user = `原片屏幕文字：\n${(texts || []).map((t) => `[${t.id}] ${t.start.toFixed(1)}~${t.end.toFixed(1)}s ${t.style || ''}：「${t.text}」`).join('\n') || '（无）'}`;
       return { system, user };
@@ -588,6 +813,12 @@ lines 只需列出改动的句子。`;
     },
   },
 };
+
+/** 逐段分镜里的「穿搭」一行（变装视频才有） */
+function lookLine(looks) {
+  if (!Array.isArray(looks) || !looks.length) return '';
+  return `\n  穿搭：${looks.map((x) => `${Number(x.start).toFixed(1)}-${Number(x.end).toFixed(1)}s 原片穿「${x.original || '未知'}」→ ${x.product ? `换成客户的「${x.product}」${x.immutable ? `（不可变：${x.immutable}）` : ''}` : '保持日常穿着（同类近似款，不换成客户产品）'}`).join('；')}`;
+}
 
 export function immutableText(im) {
   if (!im) return '';

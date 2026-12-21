@@ -25,8 +25,10 @@ export function collectTexts(shots) {
       if (!t?.text) continue;
       const want = Array.isArray(t.frames) && t.frames.length ? t.frames.filter((f) => span[f]) : [];
       const used = want.length ? want : sent;
-      const start = Math.min(...used.map((f) => span[f][0]));
-      const end = Math.max(...used.map((f) => span[f][1]));
+      // 量过实际出现时间（measureTextSpans）的以量的为准；否则按送出帧推算
+      const measured = Array.isArray(t.span) && t.span.length === 2 && t.span.every(Number.isFinite) ? t.span : null;
+      const start = measured ? measured[0] : Math.min(...used.map((f) => span[f][0]));
+      const end = measured ? measured[1] : Math.max(...used.map((f) => span[f][1]));
       const box = t.box && [t.box.x, t.box.y, t.box.w, t.box.h].every((v) => Number.isFinite(Number(v))) ? { x: clamp(t.box.x), y: clamp(t.box.y), w: clamp(t.box.w), h: clamp(t.box.h) } : { x: 0.1, y: 0.06, w: 0.8, h: 0.06 };
       out.push({ id: `t${sh.index}_${k}`, shotIndex: sh.index, text: String(t.text).slice(0, 60), box, style: t.style || '其他', start: r2(start), end: r2(Math.max(end, start + 0.6)) });
     }
@@ -34,6 +36,58 @@ export function collectTexts(shots) {
   return out;
 }
 const clamp = (v) => Math.max(0, Math.min(1, Number(v)));
+
+// —— 文字实际出现时间（2026-12-17）——
+// 每个镜头只送首/中/尾三帧给 AI 认字，长镜头里只在开头出现几秒的标题会被算成「从开头到中点」（例：标题只有 4 秒，被算成 0~81 秒），
+// 后面每段的提示词都让模型画标题。这里用代码量一遍：在文字框里每 0.5 秒取一张小灰度图，和认出文字那一帧比，
+// 变化像素超过一定比例就算文字没了。纯代码，不花钱。
+
+/** 该量的文字：非字幕（标题/花字/标签）、推算出来超过 minSec 秒的 */
+export function textsToMeasure(shots, { minSec = 2.5 } = {}) {
+  const out = [];
+  for (const t of collectTexts(shots)) {
+    if (t.style === '字幕' || t.end - t.start <= minSec) continue;
+    const sh = (shots || []).find((x) => x.index === t.shotIndex);
+    if (!sh) continue;
+    const k = Number(String(t.id).split('_').pop());
+    const vt = sh.vision?.texts?.[k];
+    const pts = { first: sh.start + Math.min(0.05, (sh.end - sh.start) / 4), mid: (sh.start + sh.end) / 2, last: Math.max(sh.start, sh.end - 0.08) };
+    const seen = (Array.isArray(vt?.frames) ? vt.frames : []).filter((f) => pts[f] != null);
+    const refT = pts[seen[0] || sh.vision?.framesSent?.[0] || 'first'];
+    out.push({ id: t.id, text: t.text, shotIndex: sh.index, k, box: t.box, shotStart: sh.start, shotEnd: sh.end, refT, start: t.start, end: t.end });
+  }
+  return out;
+}
+
+/** 两张小灰度图之间「明显变了」的像素比例 */
+export function changedRatio(a, b, pix = 40) {
+  const n = Math.min(a.length, b.length);
+  if (!n) return 1;
+  let c = 0;
+  for (let i = 0; i < n; i++) if (Math.abs(a[i] - b[i]) > pix) c++;
+  return c / n;
+}
+
+/**
+ * 从认出文字那一帧往前、往后找：连续 gap 张都「明显变了」才算文字没了（手挡一下、闪一下不算）。
+ * 返回 [开始秒, 结束秒]；量不出来返回 null。
+ */
+export function textRunAround({ start, step, frames }, refT, { thr = 0.04, pix = 40, gap = 2 } = {}) {
+  if (!frames?.length) return null;
+  const ri = Math.max(0, Math.min(frames.length - 1, Math.round((refT - start) / step)));
+  const same = (i) => changedRatio(frames[i], frames[ri], pix) < thr;
+  const walk = (dir) => {
+    let last = ri, miss = 0;
+    for (let i = ri + dir; i >= 0 && i < frames.length; i += dir) {
+      if (same(i)) { last = i; miss = 0; } else if (++miss >= gap) break;
+    }
+    return last;
+  };
+  const i0 = walk(-1), i1 = walk(1);
+  const s = i0 === 0 ? start : start + (i0 - 0.5) * step;
+  const e = i1 === frames.length - 1 ? start + frames.length * step : start + (i1 + 0.5) * step;
+  return [r2(Math.max(start, s)), r2(e)];
+}
 const r2 = (x) => Math.round(x * 100) / 100;
 const r4 = (x) => Math.round(x * 10000) / 10000;
 
@@ -207,11 +261,24 @@ export function styledSubtitle(anchor, contract) {
 }
 
 /** 模型直接写字路径：给视频编辑指令补一段「在画面里写这些字」（样式按全片统一，位置大致参考原片） */
-export function modelTextPrompt(segItems) {
+export function modelTextPrompt(segItems, { subs = [], styleRef = '' } = {}) {
   const keep = (segItems || []).filter((t) => t.action !== 'delete' && t.style !== '字幕');
-  if (!keep.length) return '画面中不要出现任何文字。';
   const pos = (b) => `${b.y < 0.33 ? '上方' : b.y > 0.66 ? '下方' : '中间'}${b.x + b.w / 2 < 0.4 ? '偏左' : b.x + b.w / 2 > 0.6 ? '偏右' : ''}`;
+  // 2026-12-17：用客户自己口播稿的作品，字幕和花字都交给视频模型画，样式照原片（styleRef = @视频1 / 首帧）
+  if (styleRef) {
+    const flower = keep.map((t) => `${t.relStart.toFixed(1)}~${t.relEnd.toFixed(1)} 秒花字「${t.text}」`);
+    const sub = (subs || []).filter((x) => x.text).map((x) => `${x.relStart.toFixed(1)}~${x.relEnd.toFixed(1)} 秒字幕「${x.text}」`);
+    if (!flower.length && !sub.length) return `画面保持${styleRef}里的样子，只出现${styleRef}里原有位置上的字`;
+    return `画面里的字幕和花字沿用${styleRef}原来的字体、颜色、描边、底框、位置和出现方式，文字内容换成：${[...flower, ...sub].join('；')}；${styleRef}里原来的字幕内容整句换掉。`;
+  }
+  if (!keep.length) return '画面中不要出现任何文字。';
   return `在画面里写出以下文字，全片用统一的字体样式（标题醒目、标签次之），位置大致参考原片、不遮挡人脸和产品；除此之外不要出现别的文字：${keep.map((t) => `${t.relStart.toFixed(1)}~${t.relEnd.toFixed(1)} 秒在画面${pos(t.box)}写「${t.text}」`).join('；')}。`;
+}
+
+/** 这一段时间里要说的话（按配音后的位置；时间相对这一段开头） */
+export function subsInSegment(lines, seg) {
+  return (lines || []).filter((l) => l.text && l.end > seg.start && l.start < seg.end)
+    .map((l) => ({ text: l.text, relStart: Math.max(0, l.start - seg.start), relEnd: Math.min(seg.duration, l.end - seg.start) }));
 }
 
 export { AD_LAW_WORDS };

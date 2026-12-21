@@ -28,7 +28,7 @@ export function makeKling(cfg, { fetchImpl = fetch } = {}) {
     estimateYuan: (sec, resolution = cfg.video.finalResolution) => sec * 2 * k.price * (resolution === '1080p' ? 1.5 : 1),
     refundRatioOnFailure: () => 1,
     buildBody({ prompt, videoUrl, images = [], resolution }) {
-      const contents = [{ type: 'prompt', text: prompt.replace(/@视频1/g, '@video_1').replace(/图片(\d+)/g, '@image_$1') }, { type: 'base_video', url: videoUrl, id: 'video_1' }];
+      const contents = [{ type: 'prompt', text: prompt.replace(/@视频1/g, '@video_1').replace(/@?图片(\d+)/g, '@image_$1') }, { type: 'base_video', url: videoUrl, id: 'video_1' }];
       images.forEach((im, i) => contents.push({ type: 'refer_image', url: im.url, id: `image_${i + 1}` }));
       return { contents, settings: { resolution: resolution === '480p' ? '720p' : resolution || cfg.video.finalResolution, aspect_ratio: 'adaptive' } };
     },

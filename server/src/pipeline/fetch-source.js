@@ -9,6 +9,44 @@ export const stripAgentItem = (it) => { if (!it || typeof it !== 'object') retur
 /** 客户端回来的存储路径必须在本作品目录下 */
 export const ownKey = (key, prefix) => typeof key === 'string' && key.startsWith(`${prefix}/`) && !key.includes('..');
 
+/**
+ * 找对标落库后的后台预取：把原视频 + 封面转存到自己的存储，列表/详情可直接站内播放。
+ * 不扣积分、不调 AI、不阻塞出列表；失败只记一笔 failed，不把客户看不懂的上游报错抛成失败任务。
+ */
+export function prefetchBenchmarkHandler(S) {
+  return {
+    concurrency: 2,
+    async run(ctx) {
+      const p = S.project(ctx.payload.projectId);
+      const bm = S.db.get('SELECT id, item FROM benchmarks WHERE id=? AND project_id=?', ctx.payload.benchmarkId, p.id);
+      if (!bm) return { skipped: 'gone' };
+      const item = j(bm.item, {}) || {};
+      if (item.saved?.key || item.sourceKey) return { skipped: 'ready' };
+      if (typeof S.useRedfox !== 'function' || !S.useRedfox(item.platform || p.platform || 'douyin')) return { skipped: 'provider' };
+      // 用户已经进入确认页在存同一条：不抢着下第二遍
+      const busy = S.flow?.activeBenchmark?.(p.id, ['fetch_source'], bm.id);
+      if (busy) return { skipped: 'fetch_source' };
+      const prefix = `${S.keyPrefix(p.account_id, p.id)}/bm_${item.id}`;
+      patchBenchmarkItem(S, bm.id, (cur) => (cur.saved?.key ? null : { ...cur, saved: { ...(cur.saved || {}), downloading: true, at: now(), tries: cur.saved?.tries || 0 } }));
+      S.emit(p.account_id, { type: 'project', projectId: p.id, fields: ['benchmarks'] });
+      ctx.progress(0.05, '准备原视频');
+      try {
+        const rf = await S.redfox.downloadToStorage(item, prefix, S.storage, { onProgress: (x) => x?.text && ctx.progress(0.05 + 0.9 * (x.ratio || 0), x.text) });
+        const saved = { key: rf.key, coverKey: rf.coverKey || null, at: now(), via: 'redfox' };
+        patchBenchmarkItem(S, bm.id, (cur) => ({ ...cur, ...stripAgentItem(rf.item), saved }));
+        S.emit(p.account_id, { type: 'project', projectId: p.id, fields: ['benchmarks'] });
+        ctx.progress(1, '原视频已经存好');
+        return { saved };
+      } catch (e) {
+        patchBenchmarkItem(S, bm.id, (cur) => (cur.saved?.key ? null : { ...cur, saved: { failed: true, at: now(), tries: (cur.saved?.tries || 0) + 1 } }));
+        S.emit(p.account_id, { type: 'project', projectId: p.id, fields: ['benchmarks'] });
+        ctx.warn(`原视频暂时没存下来：${e.message}`);
+        return { failed: true };
+      }
+    },
+  };
+}
+
 export function fetchSourceHandler(S) {
   return {
     concurrency: 2,

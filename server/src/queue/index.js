@@ -109,7 +109,8 @@ export class JobQueue extends EventEmitter {
     const job = this.get(jobId);
     if (!job) return null;
     const attempts = job.attempts + 1;
-    const nonRetryable = err?.nonRetryable || err?.code === ERR.INSUFFICIENT_CREDITS || err?.code === ERR.BAD_INPUT || err?.code === ERR.PROVIDER_CONFIG;
+    // PROVIDER_REJECT：上游明确拒收（400 参数不合法等），重试同样的请求必然同样失败，只能改输入，不能反复排队
+    const nonRetryable = err?.nonRetryable || [ERR.INSUFFICIENT_CREDITS, ERR.BAD_INPUT, ERR.PROVIDER_CONFIG, ERR.PROVIDER_REJECT, ERR.CONTENT_BLOCKED].includes(err?.code);
     const t = now();
     const msg = String(err?.message || err).slice(0, 2000);
     if (!nonRetryable && attempts < job.max_attempts) {

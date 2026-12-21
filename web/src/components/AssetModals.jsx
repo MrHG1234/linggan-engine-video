@@ -7,9 +7,9 @@ import { Modal, Button, AsyncButton, Field, Dropzone, Alert, Segmented } from '.
 
 export const REQ = {
   person: ['1 张正脸 + 2~3 张不同角度（左右侧脸约 45°、半身或全身各一张），每张都要和别的不一样', '光线明亮均匀，脸上没有大块阴影，不要逆光', '只拍本人一个人；不戴墨镜、口罩、帽檐压脸，头发别挡眼睛', '不要美颜滤镜，不要大幅修图', '背景越简单越好；衣服避开大 LOGO、大字和密集花纹', 'JPG / PNG，单张不超过 10MB，短边 1080 像素以上效果最好'],
-  selfie: ['手机竖屏拍，1080p、30 帧以上；拍之前长按屏幕上的脸，锁定对焦和亮度', '15~30 秒，一镜到底，不要剪辑、不要转场（系统自动挑最好的 3~8 秒使用）', '正对镜头自然说话，像平时口播一样；句子之间闭嘴停 1~2 秒', '脸一直在画面里，占画面三分之一以上；转头不超过 30°，手放在胸口以下', '安静、光线均匀、背景简单，画面里只有你一个人', 'MP4 / MOV，不超过 200MB'],
+  selfie: ['5 秒左右就够（长了自动只取中间 5 秒），手机竖屏、一镜到底', '正对镜头自然说话，说什么都行；脸清楚、光线亮，拍到胸口以上', '画面里只有这一个人；不要字幕、贴纸、水印，不要背景音乐', '衣服上最好不要有印字、徽章、logo（会被照着画进视频里）', '口播作品会拿这段视频当模特参考；没单独上传声音样本时，也用视频里的声音', 'MP4 / MOV，不超过 200MB'],
   voice: ['15~30 秒，只有你一个人的声音', '安静的房间，嘴离麦克风 50 厘米以内；不要背景音乐、回声、风扇声', '用平时口播的语气，吐字清楚，别刻意压嗓子，也别念得太平', '录完听一遍，把口误、咳嗽、杂音剪掉或重录', 'WAV 最好，MP3 / M4A 也行，不超过 10MB'],
-  product: ['正面、侧面、背面各一张，再加 1~2 张细节特写（LOGO、刻字、接口、质地）', '最好再来 1 张拿在手上或正在使用的图', '白底或干净的背景，对焦清楚，不反光、不过曝', '颜色要真实，不加滤镜', '填一句不能变的地方，比如「瓶身蓝色、LOGO 在正中」', 'JPG / PNG，短边 1080 像素以上'],
+  product: ['最好拍一段产品视频：手机对着产品慢慢转一圈（或转动产品），10~30 秒，系统会自动截出多个角度的产品图', '也可以传图：正面、侧面、背面各一张，再加 1~2 张细节特写（LOGO、刻字、接口、质地）', '最好再来 1 张拿在手上或正在使用的图', '白底或干净的背景，对焦清楚，不反光、不过曝', '颜色要真实，不加滤镜', '填一句不能变的地方，比如「瓶身蓝色、LOGO 在正中」', '图片 JPG / PNG，短边 1080 像素以上；视频 MP4 / MOV'],
 };
 const READ_SCRIPT = '大家好，今天给大家分享一个我自己一直在用的好东西。它最打动我的地方，是用起来特别顺手，细节也做得很用心。如果你也在找类似的，不妨先收藏起来，有问题可以在评论区问我。';
 
@@ -19,7 +19,7 @@ export function Requirements({ kind, title }) {
 export function Tips({ tips }) { return tips?.length ? <div className="soft-tips">{tips.map((t) => <div key={t}>· {t}</div>)}<div className="xs subtle">只是建议，不改也能保存。</div></div> : null; }
 
 /** 权利声明（放在上传区上方）+ 上传区 */
-function RightsUpload({ kind, accept, multiple = true, title, hint, rights, setRights, voiceRights, setVoiceRights, onUploaded, onBusy }) {
+export function RightsUpload({ kind, accept, multiple = true, title, hint, rights, setRights, voiceRights, setVoiceRights, onUploaded, onBusy }) {
   const { meta, toastError } = useApp();
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
@@ -77,6 +77,20 @@ function Recorder({ onDone }) {
   );
 }
 
+/** 背景图（场景）：一张图，传好就能当背景参考用（2026-12-17）；存进素材库 · 场景 */
+export function SceneModal({ open, onClose, onSaved }) {
+  const [rights, setRights] = useState(false);
+  return (
+    <Modal open={open} onClose={onClose} title="上传一张背景图" subtitle="成片的背景会换成这张图里的场景，人物的站位和机位照原视频。">
+      <div className="col gap-2">
+        <div className="xs subtle">· 拍一张没有人的场景，横竖都行，光线和原视频接近效果最好<br />· 会存进素材库的「场景」，下次可以直接选</div>
+        <RightsUpload kind="scene" accept="image/*" multiple={false} title="点这里或把图拖进来" hint="jpg / png" rights={rights} setRights={setRights}
+          onUploaded={(assets) => { const a = assets?.[0]; if (a) { onSaved?.({ id: a.id, name: a.name || '背景图' }); onClose?.(); } }} />
+      </div>
+    </Modal>
+  );
+}
+
 /** 我的产品：产品图 3~8 张 + 名称 + 一句卖点 + 一句不能变的地方 */
 export function ProductModal({ open, onClose, product, onSaved }) {
   const { toast } = useApp();
@@ -93,26 +107,27 @@ export function ProductModal({ open, onClose, product, onSaved }) {
   };
   return (
     <Modal open={open} onClose={onClose} wide title={product ? '改一下这个产品' : '新加一个产品'}
-      footer={<><Button variant="ghost" onClick={onClose}>取消</Button><AsyncButton variant="primary" disabled={!f.name.trim() || uploading} onClick={save}>{uploading ? '图片上传中…' : '保存'}</AsyncButton></>}>
+      footer={<><Button variant="ghost" onClick={onClose}>取消</Button><AsyncButton variant="primary" disabled={!f.name.trim() || uploading} onClick={save}>{uploading ? '上传中…' : '保存'}</AsyncButton></>}>
       <div className="col gap-4">
         <div className="grid grid-2">
           <Field label="名称"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="例如：和田玉手镯" /></Field>
           <Field label="一句卖点"><input className="input" value={f.sellingPoint} onChange={(e) => setF({ ...f, sellingPoint: e.target.value })} placeholder="例如：白玉温润细腻，圈口可选" /></Field>
         </div>
         <Field label="一句不能变的地方"><input className="input" value={f.immutable} onChange={(e) => setF({ ...f, immutable: e.target.value })} placeholder="比如「瓶身蓝色、LOGO 在正中」" /></Field>
-        <div className="label">产品图（3~8 张）</div>
+        <div className="label">产品图或产品视频（图片 3~8 张；视频会自动截出多个角度）</div>
+        <Alert tone="brand">若要保持高产品还原度，请尽可能上传产品视频或多角度图片</Alert>
         <Requirements kind="product" />
         <div className="thumb-grid">{f.images.map((a) => <div key={a.id} className="thumb selected"><img src={a.url} alt="" /><button className="x" onClick={() => setF({ ...f, images: f.images.filter((x) => x.id !== a.id) })}>×</button></div>)}</div>
         {f.images.length > 0 && f.images.length < 3 && <div className="soft-tips">· 再补几个角度（侧面、背面、细节），产品会还原得更准。不补也能保存。</div>}
         <Tips tips={tips} />
-        <RightsUpload kind="product" accept="image/jpeg,image/png,image/webp" title="拖入产品图，或点击选择" rights={rights} setRights={setRights} onBusy={setUploading}
+        <RightsUpload kind="product" accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime" title="拖入产品图或产品视频，或点击选择" hint="视频上传后会自动截出几张不同角度的产品图" rights={rights} setRights={setRights} onBusy={setUploading}
           onUploaded={(assets, t) => { setF((x) => ({ ...x, images: [...x.images, ...assets].slice(0, 8) })); setTips(t); }} />
       </div>
     </Modal>
   );
 }
 
-/** 我的人物：照片 3~4 张（必填）+ 自拍视频（选填）+ 声音样本（选填）+ 本人认证（推荐，可跳过） */
+/** 我的人物：照片 3~4 张或一段 5 秒说话视频（至少一样）+ 声音样本（选填）+ 本人认证（推荐，可跳过） */
 export function PersonModal({ open, onClose, person, onSaved, onVerify, focus }) {
   const { meta, toast, toastError } = useApp();
   const [kind, setKind] = useState('real');
@@ -142,7 +157,8 @@ export function PersonModal({ open, onClose, person, onSaved, onVerify, focus })
     // 「保存并做本人认证」：交给上层弹扫码窗（没开通认证时服务端直接记成 text_only，不弹）
     if (verify && !person && kind === 'real' && r.portrait && r.portrait.status !== 'text_only') onVerify?.(r.portrait);
   };
-  const ready = photos.length > 0 && name.trim() && (person || (consent && (kind === 'virtual' || signer)));
+  // 照片和说话视频至少有一样（2026-12-19 D95：只传一段说话视频也能当模特）
+  const ready = (photos.length > 0 || !!video) && name.trim() && (person || (consent && (kind === 'virtual' || signer)));
   return (
     <Modal open={open} onClose={onClose} wide title={person ? `改一下「${person.name}」` : '新加一个人物'} subtitle="视频里的人会换成这个人。@ 这个人时会带出他的脸、动作和声音。"
       footer={<><Button variant="ghost" onClick={onClose}>取消</Button>
@@ -165,10 +181,10 @@ export function PersonModal({ open, onClose, person, onSaved, onVerify, focus })
         </div>
 
         <div className="asset-sec">
-          <div className="row"><Video size={16} /><b>自拍视频（选填）</b>{video && <span className="xs" style={{ color: 'var(--success)' }}><CheckCircle2 size={12} /> 已上传</span>}</div>
+          <div className="row"><Video size={16} /><b>说话视频（选填，推荐：模特最像）</b>{video && <span className="xs" style={{ color: 'var(--success)' }}><CheckCircle2 size={12} /> 已上传</span>}</div>
           <Requirements kind="selfie" title="怎么拍" />
           {video?.url && <video src={video.url} controls style={{ width: 160, borderRadius: 10 }} />}
-          <RightsUpload kind="selfie" accept="video/mp4,video/quicktime" multiple={false} title="拖入自拍视频" rights={rights} setRights={setRights} onUploaded={(a, t) => { setVideo(a[0]); setTips(t); }} />
+          <RightsUpload kind="selfie" accept="video/mp4,video/quicktime" multiple={false} title="拖入说话视频" rights={rights} setRights={setRights} onUploaded={(a, t) => { setVideo(a[0]); setTips(t); }} />
         </div>
 
         <div className="asset-sec">

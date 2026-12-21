@@ -1,7 +1,7 @@
 // 通用组件（B0）：Tag、Chip、Tabs、SegTabs、Banner、EmptyState、VideoCard、BackPill、ModalV、QrCode。
 // 样式与《理想成品流程图》flow.css:313-400 一致；后面各批都用这一套，不再各写一套。
 import { useEffect, useMemo } from 'react';
-import { X } from 'lucide-react';
+import { X, Play } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { qrMatrix } from '../lib/qr.js';
 
@@ -73,14 +73,16 @@ function fmtDur(sec) {
  * props: cover, durationSec, likes, tag, tagTone, title, author, comments, collects,
  *        corner（左上角标，如「刚找到」）, pending（还没找到：闪光）, dim（半透明）, children（底部按钮区）
  */
-export function VideoCard({ cover, durationSec, likes, tag, tagTone = 'easy', tagBelow = false, title, author, comments, collects, corner, pending, dim, onClick, selected, children, className = '' }) {
+export function VideoCard({ cover, durationSec, likes, tag, tagTone = 'easy', tagBelow = false, title, author, comments, collects, corner, pending, dim, onClick, onPlay, selected, children, className = '' }) {
   return (
     <div className={`vcard2k ${selected ? 'on' : ''} ${className}`} onClick={onClick}>
       <div className={`vf ${dim ? 'dim' : ''} ${pending ? 'pending' : ''}`}>
+        {!pending && <span className="vf-nocover">{cover ? '封面暂时加载不出来' : '暂无封面'}</span>}
         {cover && !pending && <img src={cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
         {pending && <span className="shimmer" />}
         {corner && <span className="ov badge-tl">{corner}</span>}
         {tag && !tagBelow && <span className="ov badge-tr"><Tag tone={tagTone}>{tag}</Tag></span>}
+        {!pending && onPlay && <button type="button" className="ov play" onClick={(e) => { e.stopPropagation(); onPlay(); }} aria-label="在站内播放原视频" title="在站内播放"><Play size={18} /></button>}
         {!pending && durationSec != null && <span className="ov dur">{fmtDur(durationSec)}</span>}
         {!pending && likes != null && <span className="ov likes">{likes}</span>}
       </div>

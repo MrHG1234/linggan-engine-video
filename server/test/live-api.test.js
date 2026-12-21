@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeVolcTts, parseJsonObjects } from '../src/providers/tts/index.js';
 import { makeLipsync, makeAudioSeparation } from '../src/providers/misc/index.js';
+import { makeSeedance } from '../src/providers/video/seedance.js';
+import { isRetryable } from '@lj/shared';
+import { limitFps, cutSegment, probe, synthVideo } from '@lj/media';
 import { loadConfig, configSummary } from '../src/config.js';
 
 const b64 = (s) => Buffer.from(s).toString('base64');
@@ -254,6 +257,26 @@ test('Paraformer：其他子任务失败 / 任务失败仍然抛错；正常结�
   assert.equal(ok.sentences[0].text, '你好');
 });
 
+// 回归：识别结果放在 OSS 预签名地址上，多带 Content-Type 会破坏签名 → 403 SignatureDoesNotMatch，
+// 表现为「Paraformer 明明 SUCCEEDED 却转写失败」。GET 去拉结果时不能带这个头（2026-12-15 真实踩到）。
+test('Paraformer：下载识别结果（OSS 预签名地址）不能带 Content-Type，否则签名对不上 403', async () => {
+  const seen = [];
+  const fn = async (url, init = {}) => {
+    seen.push({ url: String(url), headers: init.headers || {}, method: init.method || 'POST' });
+    if (String(url).includes('/audio/asr/transcription')) return jsonRes({ output: { task_id: 'asr-1' } });
+    if (String(url).includes('/tasks/')) return jsonRes({ output: { task_status: 'SUCCEEDED', results: [{ subtask_status: 'SUCCEEDED', transcription_url: 'https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/r.json?Signature=x' }] } });
+    return jsonRes({ transcripts: [{ sentences: [{ begin_time: 0, end_time: 800, text: '小小的你', words: [] }] }] });
+  };
+  const r = await makeParaformer(asrCfg, { fetchImpl: fn }).transcribe({ url: 'https://v.test/a.mp4', durationSec: 3 });
+  assert.equal(r.sentences[0].text, '小小的你');
+  const dl = seen.find((c) => c.url.includes('dashscope-result-bj.oss'));
+  assert.ok(dl, '应该去下载识别结果');
+  assert.equal(dl.method, 'GET');
+  assert.ok(!Object.keys(dl.headers).some((k) => k.toLowerCase() === 'content-type'), 'GET 拉预签名结果不能带 Content-Type');
+  const sub = seen.find((c) => c.url.includes('/audio/asr/transcription'));
+  assert.equal(sub.headers['Content-Type'], 'application/json', '带 body 的提交仍然要 JSON 头');
+});
+
 test('伴奏检查（separateBgm）：Paraformer 对干净伴奏返回无人声 → 检查通过，沿用原片伴奏', async () => {
   const f = asrFetch({ output: { task_status: 'SUCCEEDED', results: [{ subtask_status: 'FAILED', code: 'SUCCESS_WITH_NO_VALID_FRAGMENT' }] } });
   const asr = makeParaformer(asrCfg, { fetchImpl: f });
@@ -276,4 +299,164 @@ test('伴奏检查（separateBgm）：Paraformer 对干净伴奏返回无人声 
   const r = await separateBgm(S, ctx, { manifest: { sourceKey: 'p/src.mp4' }, meta: { hasAudio: true, duration: 9 }, prefix: 'p', sentences: [] }, { probe: async () => ({ duration: 9 }), meanVolume: async () => -18 });
   assert.equal(r.key, 'p_bgm.m4a', JSON.stringify({ r, warns }));
   assert.ok(files.has('p_bgm.m4a'));
+});
+
+// ——— Seedance 2.5 参考视频帧率（2026-12-15 真实踩到）———
+// 手机素材常见 60.002 fps，Seedance 2.5 的 r2v / edit 要求参考视频 ≤60 fps，超一点点就 400 InvalidParameter。
+// 症状：候选一直卡在 queued 反复提交，界面显示「正在做第 1 段」不动。
+test('Seedance：参考视频帧率 400 不能算「可重试」——否则候选永远卡在 queued 反复提交', async () => {
+  const body = {
+    error: {
+      code: 'InvalidParameter',
+      message: 'The parameter `content[4]` specified in the request is not valid: the parameter video frame rate specified in the request must be less than or equal to 60 for model doubao-seedance-2-5 in r2v.',
+    },
+  };
+  const fn = async () => jsonRes(body, 400);
+  const cfg = { ark: { baseUrl: 'https://ark.test/api/v3', apiKey: 'k' }, video: { seedanceModel: 'doubao-seedance-2-5', finalResolution: '720p', priceBySize: { '720p': 0.1 }, seedancePrice: 0.1 } };
+  const err = await makeSeedance(cfg, { fetchImpl: fn }).submit({ prompt: 'x', videoUrl: 'https://v.test/a.mp4' }).then(() => null, (e) => e);
+  assert.ok(err, '400 必须抛错');
+  assert.equal(err.code, 'PROVIDER_REJECT', '400 参数不合法应映射成 PROVIDER_REJECT');
+  assert.equal(isRetryable(err), false, 'PROVIDER_REJECT 不能重试');
+});
+
+test('Seedance：502 / 网络抖动仍然可重试，不能被 400 的规则误伤', async () => {
+  const cfg = { ark: { baseUrl: 'https://ark.test/api/v3', apiKey: 'k' }, video: { seedanceModel: 'doubao-seedance-2-5', finalResolution: '720p', priceBySize: {}, seedancePrice: 0.1 } };
+  const err = await makeSeedance(cfg, { fetchImpl: async () => jsonRes({ error: { message: 'upstream error' } }, 502) }).submit({ prompt: 'x', videoUrl: 'https://v.test/a.mp4' }).then(() => null, (e) => e);
+  assert.equal(err.code, 'PROVIDER_ERROR');
+  assert.equal(isRetryable(err), true, '5xx 要继续自动重试');
+});
+
+test('帧率兜底：limitFps 只在超过上限时才重编码，并返回真实帧率', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lj-fps-'));
+  const src = join(dir, 'in.mp4');
+  // 造一条 30 fps 的真视频：低于上限 → 原样返回，不重编码
+  await synthVideo(src, { scenes: [{ dur: 0.6, color: 'navy' }], width: 160, height: 288, fps: 30, audio: 'none' });
+  const a = await limitFps(src, join(dir, 'out.mp4'), { maxFps: 60 });
+  assert.equal(a.changed, false, '没超上限不该重编码');
+  assert.equal(a.out, src);
+  // 造一条 120 fps 的：必须降下来
+  const fast = join(dir, 'fast.mp4');
+  await synthVideo(fast, { scenes: [{ dur: 0.6, color: 'navy' }], width: 160, height: 288, fps: 120, audio: 'none' });
+  const b = await limitFps(fast, join(dir, 'fast60.mp4'), { maxFps: 60 });
+  assert.equal(b.changed, true);
+  assert.ok((await probe(b.out)).fps <= 60.5, `降帧后应 ≤60：实测 ${(await probe(b.out)).fps}`);
+});
+
+test('帧率兜底：cutSegment 切段时把 60.002 fps 压到 60（Seedance 参考视频硬上限）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lj-cut-'));
+  const src = join(dir, 'src.mp4');
+  await synthVideo(src, { scenes: [{ dur: 1.2, color: 'navy' }], width: 160, height: 288, fps: 120, audio: 'none' });
+  const out = await cutSegment(src, 0, 0.8, join(dir, 'seg.mp4'), { audio: false, maxFps: 60 });
+  const info = await probe(out);
+  assert.ok(info.fps <= 60.5, `切出来的参考片段要 ≤60 fps：实测 ${info.fps}`);
+});
+
+// ——— HappyWan：真人素材的兜底引擎（2026-12-15）———
+// Seedance 2.5 的 edit 对含真人的参考视频固定返回 InputVideoSensitiveContentDetected.PrivacyInformation，
+// 打码三级也救不回来。改投阿里百炼 HappyWan（全能参考），默认 720P。
+import { makeHappyWan, happyWanResolution } from '../src/providers/video/happywan.js';
+
+const hwCfg = (extra = {}) => ({
+  video: {
+    happywan: { apiKey: 'ds-key', baseUrl: 'https://ws-test.cn-beijing.maas.aliyuncs.com', model: 'happywan', resolution: '720p', pricePerSec: 0.6, ...extra.video?.happywan },
+    segmentResolution: extra.segmentResolution || '720p',
+  },
+});
+
+function hwFetch({ post, polls = [] }) {
+  const calls = [];
+  const fn = async (url, init = {}) => {
+    const method = init.method || 'POST';
+    calls.push({ method, url: String(url), headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : undefined });
+    if (method === 'GET') return jsonRes(polls.shift() || { output: { task_status: 'RUNNING' } });
+    return jsonRes(post);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+test('HappyWan：清晰度只认 480P/720P/1080P，默认 720P；任意写法都夹到最近档位', () => {
+  assert.equal(happyWanResolution('720p'), '720P');
+  assert.equal(happyWanResolution('720'), '720P');
+  assert.equal(happyWanResolution('1080p'), '1080P');
+  assert.equal(happyWanResolution('2k'), '1080P');
+  assert.equal(happyWanResolution('480p'), '480P');
+  assert.equal(happyWanResolution(''), '720P');
+  assert.equal(happyWanResolution(undefined), '720P');
+  assert.equal(happyWanResolution('weird'), '720P');
+});
+
+test('HappyWan：提交走业务空间专属域名的异步接口，参考视频进 media[0]，默认 720P', async () => {
+  const f = hwFetch({ post: { output: { task_id: 'hw-1', task_status: 'PENDING' } }, polls: [{ output: { task_status: 'SUCCEEDED', video_url: 'https://cdn.test/hw.mp4' } }] });
+  const hw = makeHappyWan(hwCfg(), { fetchImpl: f });
+  assert.equal(hw.name, 'happywan');
+  const r = await hw.submit({ prompt: '基于参考视频，只把人物换掉', videoUrl: 'https://v.test/seg.mp4', images: [{ url: 'https://v.test/p1.jpg' }], durationSec: 8.4 });
+  assert.equal(r.taskId, 'hw-1');
+  const post = f.calls[0];
+  assert.equal(post.method, 'POST');
+  assert.equal(post.url, 'https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis');
+  assert.equal(post.headers.Authorization, 'Bearer ds-key');
+  assert.equal(post.headers['X-DashScope-Async'], 'enable');
+  assert.equal(post.body.model, 'happywan');
+  assert.equal(post.body.input.prompt, '基于参考视频，只把人物换掉');
+  assert.deepEqual(post.body.input.media, [
+    // 上游只认 reference_video / reference_image（写 video / image 会受理后秒失败，12-16 真机踩过）
+    { type: 'reference_video', url: 'https://v.test/seg.mp4' },
+    { type: 'reference_image', url: 'https://v.test/p1.jpg' },
+  ]);
+  assert.deepEqual(post.body.parameters, { resolution: '720P', ratio: 'adaptive', watermark: false, duration: 8 });
+  // HappyWan 的 parameters 里没有 seed / prompt_extend，不能乱传
+  assert.ok(!('seed' in post.body.parameters));
+  assert.ok(!('prompt_extend' in post.body.parameters));
+  const p = await hw.poll('hw-1');
+  assert.equal(p.status, 'succeeded');
+  assert.equal(p.videoUrl, 'https://cdn.test/hw.mp4');
+});
+
+test('HappyWan：时长夹在 2~45 秒；不给时长就不传 duration', async () => {
+  const body = (durationSec) => makeHappyWan(hwCfg(), { fetchImpl: hwFetch({ post: {} }) }).buildBody({ prompt: 'x', videoUrl: 'https://v.test/a.mp4', durationSec });
+  assert.equal(body(1).parameters.duration, 2, '不足 2 秒要抬到 2');
+  assert.equal(body(60).parameters.duration, 45, '超过 45 秒要夹到 45');
+  assert.equal(body(undefined).parameters.duration, undefined, '不给时长就不传');
+  assert.ok(!('duration' in body(undefined).parameters));
+});
+
+test('HappyWan：轮询 PENDING/RUNNING 正常、FAILED 抛错、完成但没地址抛错', async () => {
+  const run = async (polls) => makeHappyWan(hwCfg(), { fetchImpl: hwFetch({ post: { output: { task_id: 't' } }, polls }) }).poll('t');
+  assert.deepEqual(await run([{ output: { task_status: 'PENDING' } }]), { status: 'queued' });
+  assert.deepEqual(await run([{ output: { task_status: 'RUNNING' } }]), { status: 'running' });
+  const bad = await run([{ output: { task_status: 'FAILED', code: 'DataInspectionFailed', message: 'input image may contain real person' } }]);
+  assert.equal(bad.status, 'failed');
+  assert.equal(bad.error.code, 'CONTENT_BLOCKED');
+  const empty = await run([{ output: { task_status: 'SUCCEEDED' } }]);
+  assert.equal(empty.status, 'failed');
+  assert.equal(empty.error.code, 'PROVIDER_ERROR');
+});
+
+test('HappyWan：没配业务空间域名 / 没 API Key → PROVIDER_CONFIG；参考视频不是公网 URL → BAD_INPUT', () => {
+  const noBase = makeHappyWan({ video: { happywan: { apiKey: 'k', baseUrl: '' } } });
+  assert.throws(() => noBase.buildBody({ prompt: 'x', videoUrl: 'https://v.test/a.mp4' }), (e) => e.code === 'PROVIDER_CONFIG' && /DASHSCOPE_HAPPYWAN_BASE_URL/.test(e.message));
+  const noKey = makeHappyWan({ video: { happywan: { apiKey: '', baseUrl: 'https://ws.test' } } });
+  assert.throws(() => noKey.buildBody({ prompt: 'x', videoUrl: 'https://v.test/a.mp4' }), (e) => e.code === 'PROVIDER_CONFIG' && /DASHSCOPE_API_KEY/.test(e.message));
+  assert.throws(() => makeHappyWan(hwCfg()).buildBody({ prompt: 'x', videoUrl: '/local/seg.mp4' }), (e) => e.code === 'BAD_INPUT');
+});
+
+test('HappyWan（D83）：默认按万相3.0 口径用 @视频1 / @图片N、开头「参考」、用 wan3 skill 优化；HAPPYWAN_REF_STYLE=plain 退回「参考视频 / 参考图N」', () => {
+  const hw = makeHappyWan(hwCfg());
+  assert.equal(hw.videoLabel, '@视频1');
+  assert.equal(hw.refLabel(0), '@图片1');
+  assert.equal(hw.refLabel(2), '@图片3');
+  assert.equal(hw.editOpen, '参考');
+  assert.equal(hw.promptSkill, 'wan3-prompt-optimizer');
+  const c = hwCfg(); c.video.happywan.refStyle = 'plain';
+  const plain = makeHappyWan(c);
+  assert.equal(plain.videoLabel, '参考视频');
+  assert.equal(plain.refLabel(0), '参考图1');
+});
+
+test('HappyWan：按秒 × 720P 基准倍率估价，失败全额退', () => {
+  const hw = makeHappyWan(hwCfg());
+  assert.ok(Math.abs(hw.estimateYuan(10, '720p') - 10 * 0.6 * 1.5) < 1e-12);
+  assert.ok(Math.abs(hw.estimateYuan(10, '1080p') - 10 * 0.6 * 3) < 1e-12);
+  assert.equal(hw.refundRatioOnFailure(), 1);
 });

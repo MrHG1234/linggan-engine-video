@@ -41,7 +41,11 @@
 /* 素材库：授权条、卡片操作、可点缩略图 */
 .lib-rights { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); padding: 10px 12px; border-radius: 12px; background: rgba(255, 200, 92, .06); border: 1px solid rgba(255, 200, 92, .3); }
 .lib-rights input { accent-color: var(--accent); }
-.lib-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.lib-acts { display: flex; align-items: center; gap: 4px; margin-top: 8px; }
+.lib-acts .lib-del { margin-left: auto; width: 30px; padding: 0; justify-content: center; color: var(--text-3); }
+.lib-acts .lib-del:hover { color: var(--danger); background: var(--danger-soft); }
+.lib-voices { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.lib-voices > .lib-row { padding: 12px 14px; }
 .lib-th-btn { border: 0; padding: 0; width: 100%; cursor: pointer; }
 
 /* 25（P1-5）：左分组 + 右栏 */

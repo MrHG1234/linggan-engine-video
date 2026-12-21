@@ -117,6 +117,19 @@ const SCHEMA = [
   // v6（2026-12-10 终验第二轮）：产品引导页补充的质感/卖点/固定点
   `ALTER TABLE products ADD COLUMN texture TEXT;
   ALTER TABLE products ADD COLUMN filled_at INTEGER;`,
+  // v7（2026-12-15 拍板）：分段改由 AI 先看懂全片再定边界，每段带结构角色（钩子/痛点/展示…）和作用
+  `ALTER TABLE segments ADD COLUMN part TEXT;
+  ALTER TABLE segments ADD COLUMN purpose TEXT;`,
+  // v8（2026-12-17）：变装视频——原片换了几套衣服、客户给每套指定的产品（look_map）、每段对应哪几套（look_spans）
+  `ALTER TABLE projects ADD COLUMN look_map TEXT;
+  ALTER TABLE segments ADD COLUMN look_spans TEXT;`,
+  // v9（2026-12-17）：口播长度适配——片尾续拍的段（kind='tail'，没有原片片段，从上一段尾帧续拍）
+  `ALTER TABLE segments ADD COLUMN kind TEXT NOT NULL DEFAULT 'copy';`,
+  // v10（2026-12-18）：卡点变装每套只有 0.5 秒左右，短于生成下限的段从原片多取一截当参考（参考窗口 ref_start~ref_end），生成后只留这一段自己的时间
+  `ALTER TABLE segments ADD COLUMN ref_start REAL;
+  ALTER TABLE segments ADD COLUMN ref_end REAL;`,
+  // v11（2026-12-18）：卡点变装整条一次生成——造型方案（近似背景、开头新动作、每套发型妆容发饰鞋子、定妆照）
+  `ALTER TABLE projects ADD COLUMN styling TEXT;`,
 ];
 
 export function openDb(dataDir, { filename = 'app.db' } = {}) {

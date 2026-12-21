@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { scrub, customerError } from '../src/customer-text.js';
 
 const ROOT = fileURLToPath(new URL('../../web/src', import.meta.url));
+// 路径比较统一用正斜杠：Windows 上 relative() 给的是反斜杠，直接比 'pages/Admin.jsx' 会漏掉排除项
 const EXCLUDE = ['pages/Admin.jsx'];
 export const BANNED = [
   '复刻', '去重', '洗稿', '模型', '成本', '服务商', '火山', '方舟', 'Seedance', 'Seedream', 'Kling', '可灵', '通义', 'Qwen', '豆包', 'Paraformer', 'MediaKit',
@@ -16,6 +17,8 @@ export const BANNED = [
   '分数', '阈值', '及格', '自检', '报价', '预估', '预计需要', '拆解', '关键词', '搜索词', '定妆图', '服务费', '模型',
   // 2026-12-08 拍板 P5：每段直接出成片画面，客户界面不再出现「小样」
   '小样',
+  // 2026-12-17 变装视频：客户只看到「第 N 套 / 穿哪件 / 普通衣服」，不说分组算法
+  '聚类', '置信度', '把握',
 ];
 
 function files(dir) {
@@ -33,7 +36,7 @@ export function humanTexts(src) {
 test('前端文案不出现实现细节和矛盾表述', () => {
   const bad = [];
   for (const f of files(ROOT)) {
-    const rel = relative(ROOT, f);
+    const rel = relative(ROOT, f).replace(/\\/g, '/');
     if (EXCLUDE.includes(rel)) continue;
     for (const t of humanTexts(readFileSync(f, 'utf8'))) for (const w of BANNED) if (t.includes(w)) bad.push(`${rel}：「${w}」 in 「${t.slice(0, 60)}」`);
   }

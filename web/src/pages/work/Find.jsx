@@ -1,13 +1,13 @@
 // 06 找爆款进行中 / 08 对标列表（按《理想成品流程图》还原）。
 // 卡片 9:16：时长、点赞、作者、好上手 / 稍复杂，最新一条带「刚找到」；卡上不再放「用这条做」，点卡片进 09 详情。
 // 07 抖音验证不是弹窗：顶部金色横幅 + 主界面右侧浮窗（浮窗见 components/VerifyModal.jsx）。
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { RefreshCw, ListChecks, X, Hand, QrCode } from 'lucide-react';
 import { post } from '../../lib/api.js';
 import { useApp } from '../../lib/store.jsx';
 import { AsyncButton, Button, Progress, Skeleton } from '../../components/ui.jsx';
-import { VideoCard, Banner, EmptyState } from '../../components/kit.jsx';
+import { VideoCard, Banner, EmptyState, ModalV } from '../../components/kit.jsx';
 import Composer from '../../components/Composer.jsx';
 import NewAssetBridge from '../../components/NewAssetBridge.jsx';
 import { count } from '../../lib/format.js';
@@ -22,6 +22,7 @@ export default function Find({ p, reload }) {
   const [batch, setBatch] = useState(null);
   const [brief, setBrief] = useState(p.briefRaw || '');
   const [pay, setPay] = useState(false);
+  const [play, setPlay] = useState(null);
   const bridge = useRef(null);
   const finding = active(p, ['plan_keywords', 'find_benchmarks']) && fp.status !== 'later';
   const failed = !finding && fp.status !== 'done' && p.jobs.find((j) => ['find_benchmarks', 'plan_keywords'].includes(j.type) && j.status === 'failed');
@@ -42,6 +43,13 @@ export default function Find({ p, reload }) {
     catch (e) { if (e.code === 'INSUFFICIENT_CREDITS' || e.status === 402) { setPay(true); toast({ kind: 'warning', title: '积分不够，充值后再开始' }); } else toastError(e); }
   };
   const choose = async (choice) => { try { await post(`/api/interactions/${verify.id}/choice`, { choice }); } catch (e) { toastError(e); } };
+  const cacheSig = (p.benchmarks || []).map((b) => `${b.id}:${b.saved?.status || 'none'}`).join('|');
+  // 老作品 / 刚打开列表：还没存到本地的原视频补进后台预取，存好后卡片会出现「站内播放」
+  useEffect(() => {
+    if (p.state === 'finding') return;
+    if (!(p.benchmarks || []).some((b) => b.saved?.status === 'none')) return;
+    post(`/api/projects/${p.id}/benchmarks/prefetch`).catch(() => {});
+  }, [p.id, p.state, cacheSig]);
 
   const head = done ? (fp.text || '给你找到几条同行爆款，挑一条喜欢的')
     : finding ? <>正在为你找同行爆款 <span className="tnum" style={{ color: 'var(--lav)' }}>{picked}/{target}</span></>
@@ -120,13 +128,15 @@ export default function Find({ p, reload }) {
         {p.benchmarks.map((b, i) => {
           const it = b.item || {};
           const author = it.author?.nickname ? `@${it.author.nickname}` : null;
+          const cover = b.saved?.coverUrl || it.cover;
           return (
-            <VideoCard key={b.id} cover={it.cover} durationSec={it.durationSec} likes={count(it.stats?.likes)} tag={b.label} tagTone={b.label === '好上手' ? 'easy' : 'hard'}
+            <VideoCard key={b.id} cover={cover} durationSec={it.durationSec} likes={count(it.stats?.likes)} tag={b.label} tagTone={b.label === '好上手' ? 'easy' : 'hard'}
               corner={i === 0 && !done ? '刚找到' : null} title={it.title || '（无标题）'} author={author}
               tagBelow
               comments={done && it.stats?.comments != null ? count(it.stats.comments) : null}
               collects={done && it.stats?.collects != null ? count(it.stats.collects) : null}
               dim={!!verify} selected={batch?.has(b.id)}
+              onPlay={b.saved?.url ? () => setPlay({ id: b.id, url: b.saved.url, cover: b.saved.coverUrl || it.cover || null, title: it.title || '' }) : undefined}
               onClick={() => (batch ? setBatch(new Set(batch.has(b.id) ? [...batch].filter((x) => x !== b.id) : [...batch, b.id])) : nav(`/works/${p.id}/pick/${b.id}`))}>
               {batch && <div className="row" style={{ justifyContent: 'flex-end' }}>{batch.has(b.id) ? <span className="tag lav">已选</span> : <span className="tag grey">选这条</span>}</div>}
             </VideoCard>
@@ -151,6 +161,11 @@ export default function Find({ p, reload }) {
       )}
       <NewAssetBridge ref={bridge} />
       <RechargeModal open={pay} onClose={() => setPay(false)} />
+      {play?.url && (
+        <ModalV open onClose={() => setPlay(null)} title={play.title || '原视频'} sub="在站内直接看原视频，不用跳去抖音" width={420}>
+          <video key={play.id} className="bench-player" src={play.url} poster={play.cover || undefined} controls autoPlay playsInline />
+        </ModalV>
+      )}
     </div>
   );
 }

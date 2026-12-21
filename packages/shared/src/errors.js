@@ -12,6 +12,7 @@ export const ERR = {
   CREDIT_CAP: 'CREDIT_CAP',                 // 超过单条视频积分上限
   PROVIDER_CONFIG: 'PROVIDER_CONFIG',       // 缺少密钥/配置
   PROVIDER_ERROR: 'PROVIDER_ERROR',
+  PROVIDER_REJECT: 'PROVIDER_REJECT',       // 上游拒收这次请求（400 参数不合法等）：重试也不会好，必须改输入
   BAD_INPUT: 'BAD_INPUT',
   CANCELLED: 'CANCELLED',
   TIMEOUT: 'TIMEOUT',
@@ -26,7 +27,14 @@ export class AppError extends Error {
   }
 }
 
-export const isRetryable = (e) => !!(e && (e.retryable || ['TIMEOUT', 'PROVIDER_ERROR', 'RISK_CONTROL', 'AGENT_OFFLINE'].includes(e.code) || /ECONNRESET|ETIMEDOUT|socket hang up|fetch failed|5\d\d/.test(String(e.message))));
+// 明确不该重试的错误码：重试同样的输入只会得到同样的结果，还会白扣积分 / 让任务无限排队。
+const NOT_RETRYABLE = ['PROVIDER_REJECT', 'BAD_INPUT', 'PROVIDER_CONFIG', 'CONTENT_BLOCKED', 'PRIVACY_VIDEO', 'PRIVACY_IMAGE', 'INSUFFICIENT_CREDITS', 'CREDIT_CAP', 'CANCELLED'];
+
+export const isRetryable = (e) => {
+  if (!e) return false;
+  if (NOT_RETRYABLE.includes(e.code)) return false;
+  return !!(e.retryable || ['TIMEOUT', 'PROVIDER_ERROR', 'RISK_CONTROL', 'AGENT_OFFLINE'].includes(e.code) || /ECONNRESET|ETIMEDOUT|socket hang up|fetch failed|5\d\d/.test(String(e.message)));
+};
 
 export const ERROR_TEXT = {
   NO_LOGIN: '抖音登录已失效，请在客户端重新扫码登录',
@@ -41,6 +49,7 @@ export const ERROR_TEXT = {
   CREDIT_CAP: '这条视频已用到单条积分上限，已暂停，避免超支',
   PROVIDER_CONFIG: '服务暂未开通，请联系管理员',
   PROVIDER_ERROR: '生成服务有点忙，系统会自动重试',
+  PROVIDER_REJECT: '这次生成没能提交成功，系统已停下等我们处理，不用反复重试',
   BAD_INPUT: '参数有误',
   CANCELLED: '已取消',
   TIMEOUT: '处理超时，系统会自动重试',

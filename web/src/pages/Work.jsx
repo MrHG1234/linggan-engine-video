@@ -1,6 +1,7 @@
 // 一条作品的全部过程（补充说明 2 §1.3~1.6；2026-12-08 拍板 P4）：找爆款 → 用这条做（确认短页，确认前不花钱）
 // → 就按这个做（看原视频 → 文案 → 配音 → 一段段做，边做边改）→ 合成成片 → 成片。
 // 界面只讲结果和下一步，不讲正在怎么做；刷新 / 重开后状态完整恢复（数据全在服务端，推送 + 轮询兜底）。
+import ScriptPlanTip from '../components/ScriptPlanTip.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { Heart, Clock, Play, Pause, Check, Wand2, RefreshCw, ListChecks, Download, Copy, RotateCcw, HardDriveDownload, FolderOpen, Volume2, ChevronDown, ChevronRight, Coins, Clapperboard, X } from 'lucide-react';
@@ -36,9 +37,11 @@ export default function Work() {
 function OriginalVideo({ p }) {
   const sb = p.storyboard;
   const bm = p.benchmarks.find((b) => b.id === p.selectedBenchmarkId) || p.benchmarks[0];
+  // 优先用自己转存的封面（抖音 CDN 封面签名会过期返回 403，直接放原封面会黑掉）
+  const bmCover = bm?.saved?.coverUrl || bm?.item?.cover || '';
   return (
     <div className="orig-col">
-      <div className="player">{sb?.source?.url ? <video src={sb.source.url} poster={sb.source.cover} controls playsInline /> : <div className="orig-wait">{bm?.item?.cover && <img src={bm.item.cover} alt="" referrerPolicy="no-referrer" />}<span className="small"><span className="spinner" style={{ width: 14, height: 14 }} />正在看原视频…</span></div>}</div>
+      <div className="player">{sb?.source?.url ? <video src={sb.source.url} poster={sb.source.cover} controls playsInline /> : <div className="orig-wait">{bmCover && <img src={bmCover} alt="" referrerPolicy="no-referrer" />}<span className="small"><span className="spinner" style={{ width: 14, height: 14 }} />正在看原视频…</span></div>}</div>
       <div className="xs subtle">原视频{bm?.item?.title ? `：${bm.item.title}` : ''}</div>
     </div>
   );
@@ -56,6 +59,8 @@ function Confirm({ p, reload }) {
   const lb = p.lookbook;
   const bm = p.benchmarks.find((b) => b.id === p.selectedBenchmarkId) || p.benchmarks.find((b) => b.status === 'selected') || p.benchmarks[0];
   const url = bm?.item?.url || '';
+  // 优先用自己转存的封面（抖音 CDN 封面签名会过期返回 403，直接放原封面会黑掉）
+  const cover = bm?.saved?.coverUrl || bm?.item?.cover || '';
   const [gaveUp, setGaveUp] = useState(false); // 存了 3 次都没成：不再给「过会儿再试」，开始做时会重新下载
   const saved = bm?.saved?.status || 'none';
   // 进入确认要求页：排一次下载（幂等），开工时直接用这份
@@ -66,6 +71,9 @@ function Confirm({ p, reload }) {
   useEffect(() => () => clearTimeout(saveT.current), []);
   const onBrief = (v) => { setBrief(v); clearTimeout(saveT.current); saveT.current = setTimeout(() => put(`/api/projects/${p.id}/brief`, { brief: v }).then(reload).catch(() => {}), 800); };
   const len = briefText(brief).length;
+  // 变装视频的免费提示（只看标题 / 话题 / 音乐名）：@ 的产品不到 2 件时提醒一下，不拦「就按这个做」
+  const prodCount = new Set([...String(brief || '').matchAll(/\]\(product:([\w:.-]+)\)/g)].map((m) => m[1])).size;
+  const outfitTip = !!bm?.outfitHint && prodCount < 2;
   const cap = saved === 'ready' ? '原视频已经存好，开始做时直接用，不用再下载'
     : saved === 'downloading' ? '正在存原视频，开始做时直接用'
       : saved === 'failed' ? '这条原视频暂时打不开：可能被作者删了或设成了私密。还没开始花积分，建议换一条。'
@@ -74,7 +82,7 @@ function Confirm({ p, reload }) {
     <div className="confirm2">
       <div className="confirm2-l">
         <div className="vf confirm2-cover">
-          {bm?.item?.cover ? <img src={bm.item.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <div className="pick-nocover">封面</div>}
+          {cover ? <><span className="vf-nocover">封面暂时加载不出来</span><img src={cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} /></> : <div className="pick-nocover">暂无封面</div>}
         </div>
         <div className="confirm2-lrow">
           <span className="sm ellipsis">选中的爆款{bm?.item?.title ? ` · ${bm.item.title}` : ''}</span>
@@ -102,6 +110,11 @@ function Confirm({ p, reload }) {
           <div className="col gap-2 grow"><b>形象预览</b><div className="xs muted">{lbBusy ? '形象预览正在出，好了就能开始' : '换好后的人和产品大概是这个样子。不满意就说一句重出。'}</div>
             {!lbBusy && <div className="row"><input className="input" value={ask} onChange={(e) => setAsk(e.target.value)} placeholder="比如：笑容自然一点" /><AsyncButton icon={RefreshCw} onClick={async () => { await post(`/api/projects/${p.id}/lookbook`, { instruction: ask }); setAsk(''); reload(); }}>重出</AsyncButton></div>}</div>
         </div>}
+        {outfitTip && <div className="confirm2-tip">
+          <b>这条像是换装视频</b>
+          <span className="xs">原视频可能换了好几套衣服。可以在上面按出场顺序 @ 好几件产品；开始后会看清楚换了几套，不够会提醒你补。</span>
+        </div>}
+        {p.scriptPlan && <ScriptPlanTip sp={p.scriptPlan} />}
         <div className="xs muted">确认后开始：先看原视频，再写文案、配音，一段一段做出来。</div>
         <div className="confirm2-foot">
           <span className="xs faint">这一步不扣积分；开始做以后按实际用量扣</span>
@@ -120,4 +133,5 @@ function Confirm({ p, reload }) {
     </div>
   );
 }
+
 

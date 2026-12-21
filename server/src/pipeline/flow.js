@@ -4,12 +4,16 @@
 // 随时说一句只重做受影响的部分；全部暂停只拦新提交。
 import { AppError, ERR } from '@lj/shared';
 import { j } from '../db/index.js';
-import { latestScript } from './script.js';
+import { latestScript, ensureNoNarrationScript, narrationOf } from './script.js';
 import { segRow, segVoiceHash } from './render.js';
 
 export function makeFlow(S) {
   const { queue, db } = S;
   const active = (projectId, type) => db.get("SELECT * FROM jobs WHERE project_id=? AND type=? AND status IN ('queued','running','waiting') AND parent_id IS NULL ORDER BY created_at DESC LIMIT 1", projectId, type);
+  const activeBenchmark = (projectId, types, benchmarkId) => db.get(
+    `SELECT * FROM jobs WHERE project_id=? AND type IN (${(types || []).map(() => '?').join(',')}) AND status IN ('queued','running','waiting') AND parent_id IS NULL AND json_extract(payload,'$.benchmarkId')=? ORDER BY created_at DESC LIMIT 1`,
+    projectId, ...(types || []), benchmarkId,
+  );
   const start = (p, type, payload = {}, opts = {}) => {
     const ex = active(p.id, type);
     if (ex && !opts.allowParallel) return queue.get(ex.id);
@@ -17,6 +21,8 @@ export function makeFlow(S) {
   };
   const flow = {
     active,
+    /** 某条对标正在进行的取原片/预取任务（同一 benchmarkId 才算，避免不同对标互相顶掉） */
+    activeBenchmark,
     keywords: (pid) => start(S.project(pid), 'plan_keywords'),
     find: (pid, payload = {}) => {
       const p = S.project(pid);
@@ -40,6 +46,29 @@ export function makeFlow(S) {
     },
     /** 进入确认要求页时把这条原视频存下来（不扣积分；开工时直接复用） */
     fetchSource: (pid, benchmarkId) => start(S.project(pid), 'fetch_source', { benchmarkId }, { maxAttempts: 2 }),
+    /** 找完对标后后台预取原视频 + 封面：每条对标独立排队，不占用/顶掉确认页的 fetch_source */
+    prefetchBenchmark: (pid, benchmarkId) => {
+      const p = S.project(pid);
+      const ex = activeBenchmark(pid, ['fetch_source', 'prefetch_benchmark'], benchmarkId);
+      if (ex) return queue.get(ex.id);
+      return queue.enqueue({ type: 'prefetch_benchmark', accountId: p.account_id, projectId: pid, payload: { projectId: pid, benchmarkId }, maxAttempts: 2 });
+    },
+    /** 补排缺失的预取（老作品 / 上次失败后重开列表时调用；已失败的不自动重试，避免死循环） */
+    prefetchMissing(pid) {
+      const p = S.project(pid);
+      if (!S.useRedfox?.(p.platform || 'douyin')) return 0;
+      const rows = db.all("SELECT id, item FROM benchmarks WHERE project_id=? AND status IN ('candidate','found','selected')", pid);
+      let n = 0;
+      for (const r of rows) {
+        const it = j(r.item, {}) || {};
+        if (it.saved?.key || it.sourceKey || it.saved?.failed) continue;
+        if ((it.platform || 'douyin') !== 'douyin') continue;
+        if (activeBenchmark(pid, ['fetch_source', 'prefetch_benchmark'], r.id)) continue;
+        flow.prefetchBenchmark(pid, r.id);
+        n++;
+      }
+      return n;
+    },
     lookbook: (pid) => start(S.project(pid), 'lookbook'),
     script: (pid) => start(S.project(pid), 'write_script'),
     voice: (pid, payload = {}) => start(S.project(pid), 'voice', payload),
@@ -90,6 +119,26 @@ export function makeFlow(S) {
       if (!(p.person?.portraitId || p.product?.assetIds?.length || p.product?.productId)) return null;
       return flow.lookbook(pid);
     },
+    /** 卡点变装整条生成：出造型方案 / 定妆照（已有在跑的就复用；它做完一轮会接着处理新标成「等着出」的） */
+    styling(pid) {
+      const ex = db.get("SELECT * FROM jobs WHERE project_id=? AND type='styling' AND status IN ('queued','running','waiting') ORDER BY created_at DESC LIMIT 1", pid);
+      if (ex) return queue.get(ex.id);
+      return start(S.project(pid), 'styling', {}, { maxAttempts: 2 });
+    },
+    /** 客户确认了造型：停在 wait_reason='styling' 的调度任务接着往下做（没在等就补排一个） */
+    stylingReady(pid) {
+      const waiting = db.all("SELECT id FROM jobs WHERE project_id=? AND status='waiting' AND wait_reason='styling'", pid);
+      for (const jb of waiting) queue.resume(jb.id);
+      const p = S.project(pid);
+      if (!waiting.length && p.state === 'making' && !active(pid, 'make') && !active(pid, 'render')) flow.make(pid);
+    },
+    /** 变装视频：客户选好了每套穿哪件，接着往下做（停在 wait_reason='looks' 的调度任务恢复；没在等就补排一个） */
+    looksReady(pid) {
+      const waiting = db.all("SELECT id FROM jobs WHERE project_id=? AND status='waiting' AND wait_reason='looks'", pid);
+      for (const jb of waiting) queue.resume(jb.id);
+      const p = S.project(pid);
+      if (!waiting.length && p.state === 'making' && !active(pid, 'make') && !active(pid, 'render')) flow.make(pid);
+    },
     pause(pid) { S.patchSettings(pid, { paused: true }); },
     resume(pid) {
       S.patchSettings(pid, { paused: false });
@@ -115,7 +164,11 @@ export function makeFlow(S) {
       if (type === 'plan_keywords' && p.auto_mode && p.state === 'finding') flow.find(pid); // 客户已经选好了就别再开找对标
       // find_benchmarks 之后不自动选：客户点「用这条做」；花钱的生成都在「开始制作」之后（形象预览除外）
       if (type === 'analyze_benchmark') flow.lookbookIfReady(pid);
-      if (type === 'write_script') flow.voice(pid);
+      if (type === 'write_script') {
+        // 只有背景音乐的视频（没人讲话）不排配音：成片只配音乐（2026-12-15）
+        if (!narrationOf(p.storyboard).present) ensureNoNarrationScript(S, pid);
+        else flow.voice(pid);
+      }
       if (type === 'voice') flow.refreshStalePreviews(pid);
     },
   };

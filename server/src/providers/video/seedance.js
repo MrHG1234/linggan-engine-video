@@ -12,8 +12,11 @@ export function makeSeedance(cfg, { fetchImpl = fetch } = {}) {
   return {
     name: 'seedance',
     label: 'Seedance 2.5',
-    refLabel: (i) => `图片${i + 1}`,     // 提示词里引用第 i 张参考图的写法
+    refLabel: (i) => `@图片${i + 1}`,    // Seedance 2.5 官方要求用 @图片N 指代参考素材（与 @视频1 一致）
     videoLabel: '@视频1',
+    editOpen: '编辑',
+    promptSkill: 'seedance-prompt-optimizer',
+    promptMode: '视频编辑（@视频1 是唯一编辑母版，参考图提供替换对象）',
     maxRefSeconds: 30.2,
     /** 按清晰度估算（元）；每段直出成片画面，只有一个清晰度 */
     estimateYuan: (sec, resolution = cfg.video.finalResolution) => sec * (cfg.video.priceBySize[resolution] ?? cfg.video.seedancePrice),

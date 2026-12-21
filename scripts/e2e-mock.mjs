@@ -14,6 +14,11 @@ Object.assign(process.env, { PROVIDER_MODE: 'mock', DATA_DIR: dataDir, PORT: Str
 const { createApp } = await import('../server/src/app.js');
 const { synthImage, synthVideo, synthSpeech, readMetadata, probe } = await import('@lj/media');
 let app = await createApp({}, { logger: false });
+// 主流程按「一段接一段」测（余额不足断点、给还没开始的段提要求、全部暂停都依赖这个顺序）；
+// 「各段同时提交」在 ⑥c 口播那一节单独打开验证（2026-12-18）
+app.ctx.cfg.video.parallel = false;
+// 主流程验「配音 + 对口型」这条老路（人不出镜的旁白视频还走它）；AI 改写也让人物开口说（D95）在 ⑥c 口播那一节和单元测试里验
+app.ctx.cfg.video.speechAi = false;
 await app.listen({ port, host: '127.0.0.1' });
 app.ctx.services.listenPort = port;
 const base = `http://127.0.0.1:${port}`;
@@ -46,7 +51,8 @@ const HAS_UI = existsSync(new URL('../web/dist/index.html', import.meta.url));
 const uiFails = [];
 let browser = null;
 async function uiPage() {
-  if (!browser) browser = await (await import('playwright')).chromium.launch();
+  // 没装 Playwright 自带浏览器的机器（如 Windows 本机）：E2E_BROWSER_CHANNEL=msedge / chrome 用系统浏览器
+  if (!browser) browser = await (await import('playwright')).chromium.launch(process.env.E2E_BROWSER_CHANNEL ? { channel: process.env.E2E_BROWSER_CHANNEL } : {});
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const [name, value] = cookie.split('=');
   await ctx.addCookies([{ name, value, url: base }]);
@@ -400,7 +406,7 @@ try {
   log(`花字按全片统一样式排版 ✓（${ov.length} 处，标题 ${anchor.textStyle.title.color}/${anchor.textStyle.title.anim}，字幕位置 ${anchor.layout.subtitleY}）`);
   const seg0 = db.get('SELECT masked_keys, chosen_candidate_id c FROM segments WHERE project_id=? AND idx=0', p.id);
   const req0 = JSON.parse(db.get('SELECT request FROM candidates WHERE id=?', seg0.c).request);
-  if (!JSON.parse(seg0.masked_keys).clean || !/_clean|_mask_/.test(req0.refKey) || !/不要出现任何文字/.test(req0.prompt)) throw new Error('参考视频没有先擦字 / 提示词没要求干净画面');
+  if (!JSON.parse(seg0.masked_keys).clean || !/_clean|_mask_/.test(req0.refKey) || !/画幅保持干净|不要出现任何文字/.test(`${req0.prompt}${req0.draftPrompt || ""}`)) throw new Error('参考视频没有先擦字 / 提示词没要求干净画面');
   const sbSrc = JSON.parse(db.get('SELECT storyboard FROM projects WHERE id=?', p.id).storyboard).source;
   if (!sbSrc.bgmKey) throw new Error(`没有保留原片背景音乐${sbSrc.bgmFallback ? `（回退原因：${sbSrc.bgmFallback}）` : ''}`);
   if (sbSrc.bgmFallback) throw new Error(`原片背景音乐没分出来却也没报错：${sbSrc.bgmFallback}`);
@@ -420,6 +426,100 @@ try {
   if (!ag.selectedBenchmarkId) throw new Error('再做一条没记下要做的那条爆款');
   if (jobsOf(again.projectId, 'analyze_benchmark').length) throw new Error('再做一条不该提前看原视频');
   log('我的作品：已完成 · 可下载、保存 15 天、再做一条停在确认页（不提前看原视频）✓');
+
+  // ⑥b 变装视频（2026-12-17）：对标是卡点变装、原片两套衣服，客户只 @ 了一件
+  //     → 确认页提示像换装；看完原视频停下来等补（不扣做视频的钱）；选好两件后每段按对应那套换
+  {
+    const vz = await api(`/api/projects/${p.id}/again`, { method: 'POST' });
+    const vid = vz.projectId;
+    db.run("UPDATE benchmarks SET item=json_set(item, '$.title', '一秒卡点变装 #ootd') WHERE project_id=?", vid);
+    let v = await proj(vid);
+    if (!v.benchmarks.find((b) => b.id === v.selectedBenchmarkId)?.outfitHint) throw new Error('确认页应提示「像是换装视频」');
+    const pb = (await api('/api/products', { method: 'POST', body: { name: '黑色吊带裙', sellingPoint: '垂坠显瘦', immutable: '纯黑', assetIds: pa.map((a) => a.id) } })).product;
+    await api(`/api/projects/${vid}/start`, { method: 'POST', body: { brief: `穿这件 @[和田玉手镯](product:${product.id})` } });
+    v = await until('变装：看完原视频停下来等补产品', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); return x.looks?.waiting && x; }, 300000);
+    if (v.looks.items.length !== 2 || v.looks.need !== 2 || v.looks.have !== 1) throw new Error(`应识别出 2 套、需要 2 件、已选 1 件：${JSON.stringify({ n: v.looks.items.length, need: v.looks.need, have: v.looks.have })}`);
+    const vidCost = () => db.get("SELECT COUNT(*) n FROM cost_ledger WHERE project_id=? AND kind='video'", vid).n;
+    if (vidCost()) throw new Error('等补产品时不该扣做视频的钱');
+    if (!v.segments.length || v.segments.some((s) => !s.looks.length)) throw new Error('每段都要知道自己穿第几套');
+    log(`变装：确认页提示像换装 ✓；识别出 ${v.looks.items.length} 套（换装点 ${v.looks.items.slice(1).map((x) => x.ranges[0][0].toFixed(1) + 's').join('、')}），只选了 1 件 → 停下来等补、0 笔视频费 ✓`);
+    const r = await api(`/api/projects/${vid}/looks`, { method: 'PUT', body: { items: { 1: { kind: 'product', productId: product.id }, 2: { kind: 'product', productId: pb.id } } } });
+    if (r.project.looks.waiting) throw new Error('选好后还在等');
+    v = await until('变装：选好后每段做完', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); return x.segments.length && x.readyCount === x.segments.length && x; }, 400000);
+    const names = { [product.id]: '和田玉手镯', [pb.id]: '黑色吊带裙' };
+    for (const s of v.segments) {
+      const req = JSON.parse(db.get('SELECT request FROM candidates WHERE segment_id=? ORDER BY created_at DESC LIMIT 1', s.id)?.request || '{}');
+      const want = [...new Set(s.looks.map((x) => (x.id === 1 ? names[product.id] : names[pb.id])))];
+      for (const w of want) if (!String(req.draftPrompt || '').includes(w)) throw new Error(`第 ${s.index + 1} 段（${s.looks.map((x) => x.label).join('+')}）的提示词里没有「${w}」`);
+      if (want.length === 1 && String(req.draftPrompt || '').includes(want[0] === '黑色吊带裙' ? '和田玉手镯' : '黑色吊带裙')) throw new Error(`第 ${s.index + 1} 段混进了另一套的产品`);
+    }
+    if (!(await proj(vid)).looks.locked) throw new Error('开始做视频后对位应锁住');
+    log(`变装：选好两件 → ${v.segments.length} 段各按自己那套换（${v.segments.map((s) => s.looks.map((x) => x.name).join('→')).join(' / ')}）✓；开始做后对位锁住 ✓`);
+  }
+
+  // ⑥c 口播长度适配（2026-12-17）：@ 自己的口播稿
+  //     稿子比原片长 → 原片照做 + 片尾从最后一段尾帧续拍，成片 ≈ 配音说完 + 1 秒，配音原速不压缩；
+  //     稿子比原片短 → 只做原片前段（截在一句话末尾）
+  {
+    const D = (await proj(p.id)).storyboard.source.durationSec;
+    app.ctx.cfg.video.parallel = true; // 口播作品：第 1 段做好后其余段同时提交
+    const unit = '这条裙子穿上特别显瘦。'; // 10 个字
+    const mkScript = async (name, n) => (await api('/api/scripts', { method: 'POST', body: { name, text: unit.repeat(n) } })).id;
+    const longId = await mkScript('长口播稿', Math.ceil(((D + 6) * 5) / 10));
+    const shortId = await mkScript('短口播稿', Math.max(2, Math.floor((D * 0.35 * 5) / 10)));
+    // 长
+    const lp = (await api(`/api/projects/${p.id}/again`, { method: 'POST' })).projectId;
+    let x = await proj(lp);
+    await api(`/api/projects/${lp}/brief`, { method: 'PUT', body: { brief: `用这个 @[长口播稿](script:${longId})` } });
+    x = await proj(lp);
+    if (!x.scriptPlan || x.scriptPlan.mode !== 'extend') throw new Error(`确认页应预估「片尾续拍」：${JSON.stringify(x.scriptPlan)}`);
+    await api(`/api/projects/${lp}/start`, { method: 'POST', body: { brief: `用这个 @[长口播稿](script:${longId})` } });
+    x = await until('口播长：每段（含片尾续拍）做完', async () => { const y = await proj(lp); if (failed(y)) throw new Error(failed(y).error); return y.segments.length && y.readyCount === y.segments.length && y.segments.some((s) => s.kind === 'tail') && !y.jobs.some((j) => ['make', 'render'].includes(j.type) && ['queued', 'running', 'waiting'].includes(j.status)) && y; }, 400000);
+    if (!x.script.lines.every((l) => l.custom)) throw new Error('客户的稿子应原样念');
+    const sbL = db.get('SELECT storyboard FROM projects WHERE id=?', lp);
+    const fin = JSON.parse(sbL.storyboard).timeline.final;
+    const tails = x.segments.filter((s) => s.kind === 'tail');
+    log(`口播长：${x.script.lines.length} 句原样念，配音说到 ${fin.speechEnd.toFixed(1)}s（原片 ${D.toFixed(1)}s）→ 片尾续拍 ${tails.length} 截共 ${fin.tailSec.toFixed(1)}s ✓`);
+    // 配音没有被压缩：每句配音时长 ≈ 字数 / 4.5（mock 语速）
+    const vl = JSON.parse(db.get('SELECT voice FROM scripts WHERE project_id=? ORDER BY version DESC LIMIT 1', lp).voice).lines;
+    if (vl.some((v) => v.duration < (unit.length / 4.5) * 0.85)) throw new Error('有句子的配音被压缩了');
+    if (x.music?.plan === 'ask') await api(`/api/projects/${lp}/bgm`, { method: 'POST', body: { mode: 'none' } });
+    await api(`/api/projects/${lp}/finalize`, { method: 'POST' });
+    const rd = await until('口播长：合成成片', async () => { const r = db.get("SELECT * FROM renders WHERE project_id=? AND status IN ('succeeded','failed') ORDER BY version DESC LIMIT 1", lp); if (r?.status === 'failed') throw new Error(`合成失败：${r.error}`); return r; }, 400000);
+    // 2026-12-18 口播作品：人物在每段画面里自己开口说（提示词用口播模板），不对口型；成片按每段生成出来的长度拼
+    const reqs = db.all("SELECT c.request, c.lipsync_key FROM candidates c JOIN segments s ON s.id=c.segment_id WHERE c.project_id=? AND c.status='succeeded' AND COALESCE(s.kind,'copy')!='tail'", lp).map((r) => ({ req: JSON.parse(r.request || '{}'), lip: r.lipsync_key }));
+    if (!reqs.length || !reqs.every((r) => /^(参考|以)@?视频1?.*将口播稿改成："/.test(r.req.prompt || '') || /将口播稿改成："/.test(r.req.prompt || ''))) throw new Error(`口播作品的提示词应是口播模板：${reqs.map((r) => (r.req.prompt || '').slice(0, 40)).join(' | ')}`);
+    if (reqs.some((r) => r.lip)) throw new Error('口播作品不该再对口型');
+    // D95：口播提示词照 12-19 珠宝口播 v2 的结构（只说新口播、字幕花字逐条写死）
+    if (!reqs.every((r) => /口播：全程只说上面这[句段]新口播，一个字不多、一个字不少/.test(r.req.prompt || ''))) throw new Error(`口播作品的提示词应写「只说新口播」：${reqs.map((r) => (r.req.prompt || '').slice(0, 80)).join(' | ')}`);
+    if (db.all("SELECT * FROM cost_ledger WHERE project_id=? AND kind='lipsync'", lp).length) throw new Error('口播作品不该有对口型的费用');
+    const rdOpts = JSON.parse(rd.options || '{}');
+    if (rdOpts.bgmUsed !== 'model') throw new Error(`口播作品的声音应来自每段视频（bgmUsed=model），实际 ${rdOpts.bgmUsed}`);
+    // 同时提交：render 任务记了「其余 N 段同时提交（背景统一参考第 1 段的画面）」；第 2 段起带 sceneKey、不接上一段末帧
+    const rj = jobsOf(lp, 'render').at(-1);
+    const parMsg = app.ctx.queue.events(rj.id).find((e) => /同时提交/.test(e.message || ''));
+    if (!parMsg) throw new Error('口播作品应在第 1 段做好后把其余段同时提交');
+    const kidPayloads = jobsOf(lp, 'render_segment').map((j) => JSON.parse(j.payload || '{}'));
+    const copyKids = kidPayloads.filter((x) => x.sceneKey !== undefined);
+    if (!copyKids.length || copyKids.some((x) => x.relayKey)) throw new Error('同时提交的段不该再接上一段末帧');
+    if (!/背景统一参考第 1 段/.test(parMsg.message) || !copyKids.some((x) => x.sceneKey)) throw new Error('背景换相近场景时，其余段应拿第 1 段画面当背景参考');
+    if (!copyKids.some((x) => /scene_plate_/.test(x.sceneKey || ''))) throw new Error('背景参考图应先去人去字（scene_plate）');
+    // 口播核对：每段都核对过（mock 听到的就是该说的 → 通过）
+    const checks = db.all("SELECT c.qc FROM candidates c JOIN segments s ON s.id=c.segment_id WHERE c.project_id=? AND c.status='succeeded'", lp).map((r) => JSON.parse(r.qc || '{}').speech).filter(Boolean);
+    if (!checks.length || checks.some((x) => !x.ok)) throw new Error(`每段出片后应做口播核对且通过：${JSON.stringify(checks).slice(0, 200)}`);
+    log(`同时提交：${parMsg.message} ✓`);
+    log(`口播长：每段提示词是口播模板（人物自己开口说）、不对口型 ✓；成片 ${rd.duration.toFixed(1)}s 用每段自带的声音 ✓；字幕花字交给模型（${x.textMode}）✓`);
+    // 短
+    const sp = (await api(`/api/projects/${p.id}/again`, { method: 'POST' })).projectId;
+    await api(`/api/projects/${sp}/start`, { method: 'POST', body: { brief: `用这个 @[短口播稿](script:${shortId})` } });
+    const y = await until('口播短：看完原视频、配好音', async () => { const z = await proj(sp); if (failed(z)) throw new Error(failed(z).error); return z.scriptPlan?.basis === 'voice' && z; }, 300000);
+    const tl = JSON.parse(db.get('SELECT storyboard FROM projects WHERE id=?', sp).storyboard).timeline;
+    if (tl.mode !== 'cut' || !(tl.cutAt < D - 0.5)) throw new Error(`口播短应截取原片前段：${JSON.stringify(tl)}`);
+    if (Math.max(...y.segments.map((s) => s.end)) > tl.cutAt + 0.01) throw new Error('截点之后不该再分段');
+    if (y.segments.some((s) => s.kind === 'tail')) throw new Error('口播短不该续拍');
+    await api(`/api/projects/${sp}/pause`, { method: 'POST' });
+    log(`口播短：只用原片前 ${tl.cutAt.toFixed(1)}s（原片 ${D.toFixed(1)}s，截在句末）✓；成片预计 ${y.scriptPlan.outSec.toFixed(1)}s ✓`);
+  }
   // 保存期限：到期前 3 天提醒（站内 + 桌面），到期清理
   const { sweepRetention } = await import('../server/src/pipeline/storage-life.js');
   db.run('UPDATE projects SET expires_at=?, reminded_at=NULL WHERE id=?', Date.now() + 2 * 86400e3 + 60e3, p.id);
@@ -451,6 +551,8 @@ try {
   // 作品恢复：制作中途服务端重启，作品状态完整恢复并接着做完
   await app.close();
   app = await createApp({}, { logger: false });
+  app.ctx.cfg.video.parallel = false;
+  app.ctx.cfg.video.speechAi = false;
   await app.listen({ port, host: '127.0.0.1' });
   app.ctx.services.listenPort = port;
   db = app.ctx.db;

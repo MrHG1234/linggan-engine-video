@@ -26,8 +26,8 @@ function WorkRow({ w, onChanged }) {
       </button>
       <div className="wrow-b">
         <div className="wrow-t ellipsis">{w.name}</div>
-        <div className={`wrow-s ${TONE[w.status?.credits ? 'paused' : k] || 'run'}`}>
-          {k === 'making' && !w.status?.credits && <span className="spin" />}
+        <div className={`wrow-s ${TONE[w.status?.credits || w.status?.looks ? 'paused' : k] || 'run'}`}>
+          {k === 'making' && !w.status?.credits && !w.status?.looks && <span className="spin" />}
           {w.status?.text}
         </div>
         <div className="row xs faint" style={{ gap: 10 }}>
@@ -37,7 +37,7 @@ function WorkRow({ w, onChanged }) {
         </div>
         <div className="row wrap" style={{ gap: 8, marginTop: 8 }}>
           {w.status?.credits && <Button size="sm" variant="primary" onClick={() => nav('/credits')}>去充值</Button>}
-          {k === 'making' && !w.status?.credits && <Button size="sm" variant="primary" onClick={open}>继续看进度</Button>}
+          {k === 'making' && !w.status?.credits && <Button size="sm" variant="primary" onClick={open}>{w.status?.looks ? '去选产品' : '继续看进度'}</Button>}
           {w.state === 'making' && !w.status?.credits && k !== 'paused' && <Button size="sm" loading={busy} icon={Pause} onClick={pause}>暂停这条</Button>}
           {w.status?.key === 'paused' && !w.status?.credits && <Button size="sm" variant="primary" loading={busy} icon={Play} onClick={resume}>继续做</Button>}
           {k === 'done' && w.state !== 'expired' && w.downloadUrl && <a className="btn sm primary" href={w.downloadUrl}><Download size={14} />下载</a>}

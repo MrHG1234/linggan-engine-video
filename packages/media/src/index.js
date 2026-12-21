@@ -1,7 +1,7 @@
 // ffmpeg 封装（客户端与服务端共用）。所有函数只依赖 ffmpeg/ffprobe 可执行文件。
 // 路径优先级：显式 setBinaries() > 环境变量 FFMPEG_PATH/FFPROBE_PATH > ffmpeg-static/ffprobe-static。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, statSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { platform } from 'node:os';
@@ -104,6 +104,142 @@ export async function extractFrame(file, t, out, { width = 720 } = {}) {
   throw new MediaError(`抽帧失败 t=${t}`);
 }
 
+/**
+ * 屏幕某块区域随时间的缩略灰度图（看花字/标题什么时候出现、什么时候消失用）：
+ * 从 start 到 end 每 step 秒取一帧，裁出 box（0~1 相对坐标），缩成 w×h 灰度。返回 { start, step, w, h, frames: Buffer[] }。
+ */
+export async function regionSamples(file, { start = 0, end, box, step = 0.5, w = 48, h = 16, out }) {
+  ensureDir(out);
+  const c = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+  const bx = { x: c(box.x), y: c(box.y), w: Math.max(0.02, Math.min(1 - c(box.x), c(box.w))), h: Math.max(0.02, Math.min(1 - c(box.y), c(box.h))) };
+  const crop = `crop=trunc(iw*${bx.w.toFixed(4)}/2)*2:trunc(ih*${bx.h.toFixed(4)}/2)*2:trunc(iw*${bx.x.toFixed(4)}):trunc(ih*${bx.y.toFixed(4)})`;
+  await ffmpeg(['-ss', Math.max(0, start).toFixed(3), '-t', Math.max(step, end - start).toFixed(3), '-i', file, '-an', '-vf', `fps=${(1 / step).toFixed(4)},${crop},scale=${w}:${h}:flags=area,format=gray`, '-f', 'rawvideo', out], { timeoutMs: 10 * 60e3 });
+  const buf = readFileSync(out);
+  const n = Math.floor(buf.length / (w * h));
+  return { start, step, w, h, frames: Array.from({ length: n }, (_, i) => buf.subarray(i * w * h, (i + 1) * w * h)) };
+}
+
+
+// —— 量转场（2026-12-19）：卡点变装把换装点对齐到原片真实的转场帧 ——
+
+/**
+ * 找转场：缩成 96×170 灰度逐帧算帧差，峰值 > peak 且相隔 > minGap 秒的算一次转场（切点 = 峰值那一帧）。
+ * swipe：切点前约 0.17 秒里有没有明显的甩动（帧差 > max(2.5, 中位帧差×4)）——原片和模型做得好的都有，硬切没有。
+ */
+export async function detectCuts(file, { peak = 6, minGap = 0.25, out } = {}) {
+  const info = await probe(file);
+  const fps = info.fps || 30;
+  const W = 96, H = 170, N = W * H;
+  const raw = out || `${file}.cuts.gray`;
+  await ffmpeg(['-i', file, '-an', '-vf', `scale=${W}:${H},format=gray`, '-f', 'rawvideo', raw], { timeoutMs: 10 * 60e3 });
+  const b = readFileSync(raw);
+  try { (await import('node:fs')).unlinkSync(raw); } catch (_) {}
+  const n = Math.floor(b.length / N);
+  const d = [0];
+  for (let i = 1; i < n; i++) { let sum = 0; for (let k = 0; k < N; k++) sum += Math.abs(b[i * N + k] - b[(i - 1) * N + k]); d.push(sum / N); }
+  const base = [...d].sort((x, y) => x - y)[Math.floor(n / 2)] || 0;
+  const cuts = [];
+  for (let i = 2; i < n - 1; i++) {
+    if (d[i] > peak && d[i] >= d[i - 1] && d[i] >= d[i + 1] && (!cuts.length || i - cuts.at(-1).frame > fps * minGap)) {
+      const pre = d.slice(Math.max(1, i - Math.round(fps * 0.17)), i);
+      cuts.push({ frame: i, t: i / fps, peak: d[i], swipe: Math.max(0, ...pre) > Math.max(2.5, base * 4) });
+    }
+  }
+  return { fps, frames: n, duration: info.duration, base, cuts };
+}
+
+// —— 口播（2026-12-19，D95）：声音响度曲线（找句间停顿）、字幕区什么时候换字 ——
+
+/** 声音响度曲线：每 step 秒一个 dB 值（单声道 16k）；没有声音返回 [] */
+export async function audioEnvelope(file, { step = 0.05, out } = {}) {
+  const raw = out || `${file}.env.pcm`;
+  try { await ffmpeg(['-i', file, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', raw], { timeoutMs: 10 * 60e3 }); }
+  catch (_) { return []; }
+  const b = readFileSync(raw);
+  try { (await import('node:fs')).unlinkSync(raw); } catch (_) {}
+  const n = Math.floor(b.length / 2), w = Math.max(1, Math.round(16000 * step)), env = [];
+  for (let s = 0; s + w <= n; s += w) {
+    let e = 0; for (let i = 0; i < w; i++) { const v = b.readInt16LE((s + i) * 2) / 32768; e += v * v; }
+    env.push(Math.round(10 * Math.log10(e / w + 1e-12) * 10) / 10);
+  }
+  return env;
+}
+
+/**
+ * 字幕区（画面纵向 y0~y1 这一横条）什么时候换字：逐帧比这一条的变化，跳得明显的那一帧算一次切换。
+ * 只看 [start, end]；返回切换时刻（秒，绝对时间）。相邻两次至少隔 minGap 秒（一句字幕不会不到半秒就换）。
+ */
+export async function bandSwitches(file, { y0 = 0.72, y1 = 0.88, start = 0, end, thr = 14, minGap = 0.5, out } = {}) {
+  const W = 160, H = 24, N = W * H;
+  const raw = out || `${file}.band.gray`;
+  const dur = end != null ? Math.max(0.1, end - start) : null;
+  const yy0 = Math.max(0, Math.min(0.98, y0)), hh = Math.max(0.02, Math.min(1 - yy0, y1 - y0));
+  await ffmpeg(['-ss', String(start), '-i', file, ...(dur ? ['-t', String(dur)] : []), '-an', '-vf', `crop=iw*0.9:ih*${hh.toFixed(4)}:iw*0.05:ih*${yy0.toFixed(4)},scale=${W}:${H},format=gray`, '-f', 'rawvideo', raw], { timeoutMs: 10 * 60e3 });
+  const info = await probe(file);
+  const fps = info.fps || 30;
+  const b = readFileSync(raw);
+  try { (await import('node:fs')).unlinkSync(raw); } catch (_) {}
+  const n = Math.floor(b.length / N), out2 = [];
+  for (let i = 1; i < n; i++) {
+    let s = 0; for (let k = 0; k < N; k++) s += Math.abs(b[i * N + k] - b[(i - 1) * N + k]);
+    const d = s / N, t = start + i / fps;
+    if (d > thr && (!out2.length || t - out2.at(-1) >= minGap)) out2.push(Math.round(t * 1000) / 1000);
+  }
+  return out2;
+}
+
+/**
+ * 口播分段的接缝（2026-12-19 D96）：各段同时生成、直接硬拼会跳一下（人的姿势、位置差一点点）。
+ * 接缝都在句子之间的停顿上：把前一段最后 k 帧和后一段最前 k 帧换成 2k 帧「变形过渡」——
+ * 拿前一段倒数第 k+1 帧和后一段第 k 帧做运动插帧，补出中间的画面（剪辑里的 morph cut）。总帧数不变，声音不用挪。
+ * clips：同一尺寸 / 帧率的片段（已经 fitClip 过）；返回 { out, bridged }。
+ */
+export async function morphJoin(clips, out, { k = 3, fps = 24, tmpDir, hard = [] } = {}) {
+  ensureDir(out);
+  if (!clips?.length) throw new MediaError('没有片段');
+  if (clips.length === 1) { await ffmpeg(['-i', clips[0], '-c', 'copy', out]); return { out, bridged: 0 }; }
+  const dir = tmpDir || dirname(out);
+  const tag = Date.now();
+  const frames = [];
+  for (const c of clips) frames.push(Math.round((await probe(c)).duration * fps));
+  const enc = ['-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p', '-r', String(fps)];
+  const parts = [];
+  let bridged = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const n = frames[i];
+    const cutHead = i > 0 && !hard[i - 1] && frames[i - 1] > 2 * k + 2 && n > 2 * k + 2 ? k : 0;
+    // hard[i] = 第 i 和 i+1 段之间原片本来就是镜头切换：照旧硬切，不做过渡
+    const ok = (j) => j >= 0 && j < clips.length - 1 && !hard[j] && frames[j] > 2 * k + 2 && frames[j + 1] > 2 * k + 2;
+    const cutTail = ok(i) ? k : 0;
+    const piece = join(dir, `mj_${tag}_${i}.mp4`);
+    await ffmpeg(['-i', clips[i], '-vf', `select='between(n\\,${cutHead}\\,${n - cutTail - 1})',setpts=N/(${fps}*TB)`, ...enc, '-frames:v', String(n - cutHead - cutTail), piece]);
+    parts.push(piece);
+    if (cutTail) {
+      // 过渡：前一段倒数第 k+1 帧 → 后一段第 k 帧，插出 2k 帧
+      const a = join(dir, `mj_${tag}_${i}_a.png`), b = join(dir, `mj_${tag}_${i}_b.png`);
+      await ffmpeg(['-i', clips[i], '-vf', `select='eq(n\\,${n - k - 1})'`, '-frames:v', '1', a]);
+      await ffmpeg(['-i', clips[i + 1], '-vf', `select='eq(n\\,${k})'`, '-frames:v', '1', b]);
+      const seq = join(dir, `mj_${tag}_${i}_%d.png`);
+      const { copyFileSync } = await import('node:fs');
+      // 三帧（a, b, b）：只给两帧时 minterpolate 一帧都不出
+      copyFileSync(a, seq.replace('%d', '1')); copyFileSync(b, seq.replace('%d', '2')); copyFileSync(b, seq.replace('%d', '3'));
+      const bridge = join(dir, `mj_${tag}_${i}_bridge.mp4`);
+      try {
+        // 两帧当 1 帧/秒的片子，插到每秒 2k+1 帧：第 1..2k 帧就是中间的过渡画面
+        // scd=none：两帧差得多时 minterpolate 会当成换镜头、只重复不插帧
+        await ffmpeg(['-framerate', '1', '-i', seq, '-vf', `minterpolate=fps=${2 * k + 1}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,select='between(n\\,1\\,${2 * k})',setpts=N/(${fps}*TB)`, ...enc, '-frames:v', String(2 * k), bridge]);
+        bridged++;
+      } catch (_) {
+        // 插帧失败：两帧之间做 2k 帧的交叉淡化（至少不是硬跳）
+        await ffmpeg(['-loop', '1', '-t', String(k / fps), '-i', a, '-loop', '1', '-t', String(k / fps), '-i', b, '-filter_complex', `[0][1]xfade=transition=fade:duration=${(k / fps).toFixed(4)}:offset=0,fps=${fps}`, ...enc, '-frames:v', String(2 * k), bridge]);
+      }
+      parts.push(bridge);
+    }
+  }
+  await concatClips(parts, out);
+  return { out, bridged };
+}
+
 /** 每个镜头抽首/中/尾三帧 */
 export async function extractKeyframes(file, shots, outDir, { width = 720 } = {}) {
   mkdirSync(outDir, { recursive: true });
@@ -117,17 +253,110 @@ export async function extractKeyframes(file, shots, outDir, { width = 720 } = {}
   return res;
 }
 
+/**
+ * 产品视频 → 几张清楚、角度不同的产品图（D97，客户在「产品」里上传视频）：
+ * 每隔 step 秒取一张 128×128 灰度小图，按时间均分成 count 段，每段取最清楚的一张（拉普拉斯方差最大）；
+ * 全黑 / 一片平（没细节）的不要，和已选的太像（平均差 < minDiff）也不要。返回 [{ t, file }]（按时间先后）。
+ */
+export function frameStats(buf, W, H) {
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) sum += buf[i];
+  const mean = sum / buf.length;
+  let s1 = 0, s2 = 0, n = 0;
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      const l = 4 * buf[i] - buf[i - 1] - buf[i + 1] - buf[i - W] - buf[i + W];
+      s1 += l; s2 += l * l; n++;
+    }
+  }
+  return { mean, sharp: s2 / n - (s1 / n) ** 2 };
+}
+export function frameDiff(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+  return s / a.length;
+}
+export async function pickFrames(file, outDir, { count = 6, width = 1080, maxSec = 120, minDiff = 8 } = {}) {
+  mkdirSync(outDir, { recursive: true });
+  const info = await probe(file);
+  const dur = Math.min(maxSec, Number(info.duration) || 0);
+  if (!(dur > 0)) throw new MediaError('视频时长读不出来');
+  const step = Math.max(0.25, dur / 240);
+  const W = 128, H = 128, N = W * H;
+  const raw = join(outDir, 'cand.gray');
+  await ffmpeg(['-t', dur.toFixed(3), '-i', file, '-vf', `fps=${(1 / step).toFixed(4)},scale=${W}:${H},format=gray`, '-f', 'rawvideo', raw], { timeoutMs: 5 * 60e3 });
+  const all = readFileSync(raw);
+  const cands = [];
+  for (let i = 0; i * N + N <= all.length; i++) {
+    const buf = all.subarray(i * N, i * N + N);
+    const { mean, sharp } = frameStats(buf, W, H);
+    // 全黑、或者一片平（过曝白屏 / 纯色转场）的不要；白底产品图有细节，照样能选
+    if (mean < 18 || sharp < 2) continue;
+    cands.push({ t: Math.min(dur - 0.05, i * step), buf, sharp });
+  }
+  if (!cands.length) throw new MediaError('视频里没有能用的画面（太暗或看不清）');
+  const k = Math.max(1, Math.min(count, cands.length));
+  const picked = [];
+  for (let w = 0; w < k; w++) {
+    const lo = (dur * w) / k, hi = (dur * (w + 1)) / k;
+    const inWin = cands.filter((c) => c.t >= lo && c.t < hi).sort((a, b) => b.sharp - a.sharp);
+    const c = inWin.find((x) => picked.every((p) => frameDiff(p.buf, x.buf) >= minDiff));
+    if (c) picked.push(c);
+  }
+  if (!picked.length) picked.push([...cands].sort((a, b) => b.sharp - a.sharp)[0]);
+  picked.sort((a, b) => a.t - b.t);
+  const out = [];
+  for (const [i, c] of picked.entries()) out.push({ t: c.t, file: await extractFrame(file, c.t, join(outDir, `frame_${i}.jpg`), { width }) });
+  return out;
+}
+
 export async function lastFrame(file, out, { width = 1080 } = {}) {
   const { duration } = await probe(file);
   return extractFrame(file, Math.max(0, duration - 0.05), out, { width });
 }
 
-/** 切一段（重编码保证关键帧对齐，CRF16 高质量） */
-export async function cutSegment(file, start, end, out, { audio = true } = {}) {
+// 源文件帧率缓存：切段时同一文件会被切很多次，没必要每段都 ffprobe 一遍
+const fpsCache = new Map();
+async function srcFpsOf(file) {
+  const hit = fpsCache.get(file);
+  if (hit !== undefined) return hit;
+  let fps = 0;
+  try { fps = (await probe(file)).fps || 0; } catch { fps = 0; }
+  if (fpsCache.size > 500) fpsCache.clear();
+  fpsCache.set(file, fps);
+  return fps;
+}
+
+/**
+ * 切一段（重编码保证关键帧对齐，CRF16 高质量）。
+ * maxFps：输出帧率上限。手机拍的视频常见 60.002 fps，而 Seedance 2.5 的视频编辑要求参考视频 ≤60 fps，
+ * 超一点点就 400 InvalidParameter（"video frame rate ... must be less than or equal to 60"），所以这里统一下压。
+ * 传 0 / null 表示保留源帧率。
+ */
+export async function cutSegment(file, start, end, out, { audio = true, maxFps = 60 } = {}) {
   ensureDir(out);
-  await ffmpeg(['-ss', start.toFixed(3), '-i', file, '-t', (end - start).toFixed(3), '-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p',
-    ...(audio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']), '-movflags', '+faststart', out]);
+  const fps = maxFps ? await srcFpsOf(file) : 0;
+  const args = ['-ss', start.toFixed(3), '-i', file, '-t', (end - start).toFixed(3)];
+  if (fps > maxFps) args.push('-r', String(maxFps)); // CFR 化，输出正好 maxFps
+  args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p',
+    ...(audio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']), '-movflags', '+faststart', out);
+  await ffmpeg(args);
   return out;
+}
+
+/**
+ * 帧率兜底：已有片段（存量数据 / 上游给的）帧率超上限时重编码降帧，分辨率与音轨不动。
+ * 用途：送 Seedance 前确保参考视频 ≤60 fps，不改分辨率是为了不破坏 ratio=adaptive 的原始比例。
+ * @returns {{out:string, changed:boolean, fps:number}}
+ */
+export async function limitFps(file, out, { maxFps = 60 } = {}) {
+  const info = await probe(file);
+  if (!(info.fps > maxFps)) return { out: file, changed: false, fps: info.fps };
+  ensureDir(out);
+  await ffmpeg(['-i', file, '-r', String(maxFps), '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p',
+    '-c:a', 'copy', '-movflags', '+faststart', out]);
+  return { out, changed: true, fps: maxFps };
 }
 
 /**
@@ -208,6 +437,75 @@ export async function normalizeClip(file, out, { width = 1080, height = 1920, fp
   return out;
 }
 
+/**
+ * 生成段时长对不上原段时怎么补（纯函数，好测）：
+ * 先整段均匀变速（不超过 ±maxStretch，看不出快慢），变速后还差的才定格补齐（只在极端情况下才会有）。
+ * 以前是直接把最后一帧定格补齐：4.04 秒的生成段补到 4.4 秒 = 停住 0.37 秒，成片里明显卡一下。
+ * @returns {{ factor: number, padSec: number }} factor > 1 表示放慢
+ */
+export function planFit(srcDur, target, maxStretch = 0.15) {
+  if (!(srcDur > 0) || !(target > 0)) return { factor: 1, padSec: 0 };
+  const factor = Math.min(1 + maxStretch, Math.max(1 - maxStretch, target / srcDur));
+  return { factor: Math.round(factor * 1e6) / 1e6, padSec: r3(Math.max(0, target - srcDur * factor)) };
+}
+
+/**
+ * 合成前把一段生成画面对齐到原段时长，并统一分辨率 / 帧率（替代 normalizeClip 的「末帧定格补齐」）：
+ *   - 时长：planFit() 均匀变速，不定格；
+ *   - 帧率：生成模型常出 24 帧，成片 30 帧。用 fps 滤镜转换会每 4 帧重复一帧（全程轻微顿挫），
+ *     interp='mci' 时用运动插帧补出中间帧（较慢，约 7 倍实时）；'blend' 用相邻帧混合（快，但快动作会有拖影）；'none' 退回重复帧。
+ *     帧率本来就对、也不用变速时不插帧。
+ *   - 插帧在原分辨率上做，做完再缩放，省时间。
+ * @returns {{ out, factor, padSec, interpolated }}
+ */
+export async function fitClip(file, out, { width = 1080, height = 1920, fps = 30, duration, interp = 'mci', maxStretch = 0.15 } = {}) {
+  ensureDir(out);
+  const info = await probe(file);
+  const { factor, padSec } = duration ? planFit(info.duration, duration, maxStretch) : { factor: 1, padSec: 0 };
+  const effFps = (info.fps || fps) / factor;
+  const needInterp = interp !== 'none' && Math.abs(effFps - fps) > 0.01;
+  const chain = [];
+  if (Math.abs(factor - 1) > 1e-6) chain.push(`setpts=PTS*${factor}`);
+  if (needInterp && interp === 'mci') chain.push(`minterpolate=fps=${fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`);
+  else if (needInterp && interp === 'blend') chain.push(`framerate=fps=${fps}`);
+  // 插帧输出的时间戳不规整，不再过一道 fps 的话按时长截会少截 1~2 帧（实测 4.5 秒只出了 4.43 秒）
+  chain.push(`fps=${fps}`);
+  chain.push(`scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos`, `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`, 'setsar=1');
+  // 插帧 / 变速后末尾差 1~2 帧（最后一帧的显示时长），加上 padSec，用定格补齐这一点点（≤ 0.1 秒看不出）
+  if (duration) chain.push(`tpad=stop_mode=clone:stop_duration=${r3(padSec + 0.2)}`);
+  chain.push('format=yuv420p');
+  const args = ['-i', file, '-vf', chain.join(','), '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-r', String(fps)];
+  // 按帧数截（比 -t 准）：拼接后的总时长要和原片一帧不差，配音时间轴才对得上
+  if (duration) args.push('-frames:v', String(Math.round(duration * fps)));
+  await ffmpeg([...args, out], { timeoutMs: 30 * 60e3 });
+  return { out, factor, padSec, interpolated: needInterp ? interp : null };
+}
+
+/**
+ * 按接缝拼接：seams[i] 是第 i 段与第 i+1 段之间的交叉淡化秒数，0 = 硬切。
+ * 全是硬切时走无损拼接（和以前一样）；有淡化时整体重新编码（xfade 链）。
+ * 调用方负责给需要淡化的相邻两段各多留 seam/2 秒，总时长才不变。
+ */
+export async function joinClips(files, out, { seams = [] } = {}) {
+  if (!seams.some((s) => s > 0)) return concatClips(files, out);
+  ensureDir(out);
+  const durs = [];
+  for (const f of files) durs.push((await probe(f)).duration);
+  const inputs = files.flatMap((f) => ['-i', f]);
+  const parts = files.map((_, i) => `[${i}:v]settb=AVTB,setpts=PTS-STARTPTS[v${i}]`);
+  let acc = 'v0';
+  let accLen = durs[0];
+  for (let i = 1; i < files.length; i++) {
+    const s = Math.max(0, Math.min(seams[i - 1] || 0, durs[i - 1] / 2, durs[i] / 2));
+    const o = `x${i}`;
+    if (s > 0) { parts.push(`[${acc}][v${i}]xfade=transition=fade:duration=${r3(s)}:offset=${r3(accLen - s)}[${o}]`); accLen += durs[i] - s; }
+    else { parts.push(`[${acc}][v${i}]concat=n=2:v=1:a=0[${o}]`); accLen += durs[i]; }
+    acc = o;
+  }
+  await ffmpeg([...inputs, '-filter_complex', parts.join(';'), '-map', `[${acc}]`, '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p', out], { timeoutMs: 30 * 60e3 });
+  return out;
+}
+
 /** 无损拼接（输入已统一编码参数） */
 export async function concatClips(files, out) {
   ensureDir(out);
@@ -269,7 +567,9 @@ export async function muxFinal({ video, audio, ass = null, fontsDir = null, labe
 /** 截取一段音频（不足时补静音），用于按段对口型、给小样配上本段的配音 */
 export async function sliceAudio(file, start, duration, out) {
   ensureDir(out);
-  await ffmpeg(['-ss', Math.max(0, start).toFixed(3), '-i', file, '-t', duration.toFixed(3), '-af', `apad,atrim=0:${duration.toFixed(3)}`, '-c:a', 'aac', '-b:a', '160k', out]);
+  // 按扩展名定编码：.mp3 出 mp3（HappyWan 的参考音频只认 mp3 / wav，12-19 真机 m4a 报 Unsupported audio format），其余 aac
+  const codec = /\.mp3$/i.test(out) ? ['-c:a', 'libmp3lame', '-b:a', '160k'] : /\.wav$/i.test(out) ? ['-c:a', 'pcm_s16le'] : ['-c:a', 'aac', '-b:a', '160k'];
+  await ffmpeg(['-ss', Math.max(0, start).toFixed(3), '-i', file, '-t', duration.toFixed(3), '-af', `apad,atrim=0:${duration.toFixed(3)}`, ...codec, out]);
   return out;
 }
 
@@ -286,8 +586,10 @@ export async function muxPreview({ video, audio, out, duration }) {
   return out;
 }
 
+// 冒号要转义两层（滤镜图一层、选项值一层）：写成 `C\\:`。只转一层的 `C\:` 在 Windows 盘符路径上会被 ffmpeg 拆坏
+// （ffmpeg 9 实测：subtitles= 报 original_size 不合法、drawtext 报解析失败）；macOS / Linux 路径里没有冒号，不受影响。
 export function escapeFilterPath(p) {
-  return String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'").replace(/,/g, '\\,').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+  return String(p).replace(/\\/g, '/').replace(/:/g, '\\\\:').replace(/'/g, "\\'").replace(/,/g, '\\,').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
 }
 
 /** 读取 MP4 元数据（验证 AIGC 标识写入） */
@@ -497,6 +799,17 @@ export async function composeImages(files, out, { width = 1080, height = 1920 } 
 }
 
 /** 视频转色（mock 生成：模拟「换了人和产品」的视觉差异） */
+/** 一张图 → N 秒视频（缓慢推近）；给模拟引擎做「首帧续拍」用。图为空时用灰底 */
+export async function stillToVideo(img, out, { duration = 3, width = 720, height = 1280, fps = 24 } = {}) {
+  ensureDir(out);
+  const d = Math.max(1, Number(duration) || 3);
+  const frames = Math.round(d * fps);
+  const src = img ? ['-loop', '1', '-i', img] : ['-f', 'lavfi', '-i', `color=c=gray:s=${width}x${height}:r=${fps}`];
+  const vf = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},zoompan=z='min(zoom+0.0008,1.06)':d=${frames}:s=${width}x${height}:fps=${fps},format=yuv420p`;
+  await ffmpeg([...src, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', d.toFixed(3), '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', out]);
+  return out;
+}
+
 export async function recolorVideo(file, out, { hue = 40, saturation = 1.1, label = '', fontFile = findCjkFont(), maskBars = false, height } = {}) {
   ensureDir(out);
   const vf = [`hue=h=${hue}:s=${saturation}`, 'eq=contrast=1.04:brightness=0.01'];

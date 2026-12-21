@@ -9,12 +9,16 @@ export function redact(o) {
 }
 
 export async function httpJson(url, { method = 'POST', headers = {}, body, timeoutMs = 120000, retries = 2, fetchImpl = fetch, label = '模型服务' } = {}) {
+  // Content-Type 只在真的带 body 时才加：GET 去拉 OSS/S3 预签名结果地址时多带这个头会破坏签名校验（403 SignatureDoesNotMatch，
+  // 表现为 Paraformer 明明 SUCCEEDED 却「转写失败」）。调用方显式给了就不覆盖。
+  const hasCT = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+  const finalHeaders = body === undefined || hasCT ? headers : { 'Content-Type': 'application/json', ...headers };
   return retry(async () => {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), timeoutMs);
     let r;
     try {
-      r = await fetchImpl(url, { method, headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: ac.signal });
+      r = await fetchImpl(url, { method, headers: finalHeaders, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: ac.signal });
     } catch (e) {
       throw new AppError(ERR.PROVIDER_ERROR, `${label}网络错误：${e.name === 'AbortError' ? '超时' : e.message}`, { retryable: true });
     } finally { clearTimeout(t); }
@@ -38,6 +42,10 @@ export function mapErrorCode(code, msg, status) {
   if (/SensitiveContent|content_filter|DataInspectionFailed|risk/i.test(s)) return ERR.CONTENT_BLOCKED;
   if (status === 401 || status === 403 || /InvalidApiKey|AuthenticationError|Unauthorized/i.test(s)) return ERR.PROVIDER_CONFIG;
   if (status === 402 || /Arrearage|InsufficientBalance|AccountOverdue/i.test(s)) return ERR.PROVIDER_CONFIG;
+  // 400 系（参数不合法 / 格式不支持 / 素材不合规但没被上面的规则命中）：重试同样的请求必然同样失败。
+  // 曾经这里一律落到 PROVIDER_ERROR，而 PROVIDER_ERROR 在 isRetryable 白名单里，
+  // 于是「参考视频 60.002 fps 超过 Seedance 上限」这类错误会让候选永远卡在 queued 反复提交（实测现象）。
+  if (status === 400 || /InvalidParameter|InvalidRequest|UnsupportedParameter/i.test(s)) return ERR.PROVIDER_REJECT;
   return ERR.PROVIDER_ERROR;
 }
 

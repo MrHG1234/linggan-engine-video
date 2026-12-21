@@ -1,6 +1,6 @@
 // 09 对标详情（按《理想成品流程图》2026-12-09 19:19 更正）：整页，左边只放封面，不下载、不在线播原片。
 // 「用这条做」→ 进入 09b 确认要求页（那时才在后台把原视频存下来）。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Heart, MessageSquare, Star, Clock, Music, ExternalLink } from 'lucide-react';
 import { get, post } from '../../lib/api.js';
@@ -17,6 +17,7 @@ export default function Pick() {
   const nav = useNavigate();
   const [p, setP] = useState(null);
   const [err, setErr] = useState(null);
+  const heldRef = useRef({ id: null, url: null });
   useEffect(() => { get(`/api/projects/${id}`).then((r) => setP(r.project)).catch(setErr); }, [id, bid]);
   if (err) return <ErrorState error={err} />;
   if (!p) return <div className="col gap-4"><Skeleton h={40} w={320} /><Skeleton h={420} /></div>;
@@ -24,15 +25,29 @@ export default function Pick() {
   if (!b) return <ErrorState error={{ message: '这条视频不在结果里，回列表重新挑一条' }} />;
   const it = b.item || {};
   const author = it.author?.nickname ? `@${it.author.nickname}` : '';
+  // 轮询刷新出来的预签名 URL 可能变化；同一对标锁定首次拿到的地址，避免 <video> 被重载（播几秒自动重播、拖不动）
+  if (heldRef.current.id !== b.id) heldRef.current = { id: b.id, url: null };
+  if (!heldRef.current.url && b.saved?.url) heldRef.current.url = b.saved.url;
+  const videoUrl = heldRef.current.url;
+  const cover = b.saved?.coverUrl || it.cover || null;
   const use = async () => { try { await post(`/api/projects/${id}/use`, { benchmarkId: bid }); nav(`/works/${id}`); } catch (e) { toastError(e); } };
   const back = () => nav(`/works/${id}`);
   return (
     <div className="pick">
       <div className="pick-l">
         <div className="vf pick-cover">
-          {it.cover ? <img src={it.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <div className="pick-nocover">这条只放了封面</div>}
+          {videoUrl ? (
+            <video className="pick-video" src={videoUrl} poster={cover || undefined} controls playsInline preload="metadata" />
+          ) : (
+            <>
+              <div className="pick-nocover">{cover ? '封面暂时加载不出来' : '这条只放了封面'}</div>
+              {cover && <img src={cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
+            </>
+          )}
         </div>
-        {it.url ? <a className="btn sm" href={it.url} target="_blank" rel="noreferrer no-referrer" referrerPolicy="no-referrer"><ExternalLink size={14} />去抖音看原视频</a>
+        {videoUrl ? <div className="xs faint pick-cap">已经存好，直接在站内看原视频，不用跳去抖音。</div>
+          : b.saved?.status === 'downloading' ? <div className="xs faint pick-cap">原视频正在准备，马上就能在站内看。</div>
+          : it.url ? <a className="btn sm" href={it.url} target="_blank" rel="noreferrer no-referrer" referrerPolicy="no-referrer"><ExternalLink size={14} />去抖音看原视频</a>
           : <span className="xs faint pick-cap">这条没有原视频地址</span>}
       </div>
       <div className="pick-r">

@@ -9,10 +9,11 @@ import { voiceHandler, composeHandler } from './compose.js';
 import { makeFlow } from './flow.js';
 import { makeHandler } from './make.js';
 import { saveLocalHandler } from './storage-life.js';
-import { fetchSourceHandler } from './fetch-source.js';
+import { fetchSourceHandler, prefetchBenchmarkHandler } from './fetch-source.js';
 import { recognizeHandler } from './recognize.js';
 import { ERR } from '@lj/shared';
 
+import { stylingHandler } from './outfit-whole.js';
 export { CUSTOMER_JOB_LABELS as JOB_LABELS } from '../customer-text.js';
 
 export function makeHandlers(S) {
@@ -20,7 +21,7 @@ export function makeHandlers(S) {
   const raw = {
     plan_keywords: planKeywordsHandler(S), find_benchmarks: findHandler(S), analyze_benchmark: analyzeHandler(S),
     lookbook: lookbookHandler(S), portrait: portraitHandler(S), render: renderHandler(S), render_segment: renderSegmentHandler(S), segment_post: segmentPostHandler(S), finalize: finalizeHandler(S),
-    write_script: scriptHandler(S), voice: voiceHandler(S), compose: composeHandler(S), make: makeHandler(S), voice_clone: voiceCloneHandler(S), save_local: saveLocalHandler(S), fetch_source: fetchSourceHandler(S), recognize_asset: recognizeHandler(S),
+    write_script: scriptHandler(S), voice: voiceHandler(S), compose: composeHandler(S), make: makeHandler(S), voice_clone: voiceCloneHandler(S), save_local: saveLocalHandler(S), fetch_source: fetchSourceHandler(S), prefetch_benchmark: prefetchBenchmarkHandler(S), recognize_asset: recognizeHandler(S), styling: stylingHandler(S),
   };
   const out = {};
   for (const [type, h] of Object.entries(raw)) {

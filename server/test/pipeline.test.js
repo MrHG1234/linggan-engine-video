@@ -5,7 +5,7 @@ import { rankBySwap, heuristicSwap, textSwapScores, mergeItems } from '../src/pi
 import { validateAction, FIND_BUDGET } from '../src/pipeline/find-validator.js';
 import { normalizeKeywordPlan, checkKeywordRule, enforceKeywordRule } from '../src/pipeline/keywords.js';
 import { checkScript, normalizeLines } from '../src/pipeline/script.js';
-import { buildPrompt, segVoiceHash, qcScore } from '../src/pipeline/render.js';
+import { buildPrompt, imageRolesOf, segVoiceHash, qcScore, checkOptimizedPrompt, optimizeVideoPrompt } from '../src/pipeline/render.js';
 import { PROMPTS, BASE_PROMPT, PRIORITY } from '../src/prompts/index.js';
 import { makeMockLLM } from '../src/providers/llm/mock.js';
 import { makeModeration } from '../src/providers/misc/index.js';
@@ -75,17 +75,105 @@ test('口播检查：照搬原话、太长、禁用词、句数', async () => {
   assert.deepEqual(await checkScript(ok, sentences, mod), []);
 });
 
-test('替换指令：没指定人物/产品也要换样子；客户补充要求排在替换规则之后', () => {
-  const engine = { refLabel: (i) => `图片${i + 1}` };
-  const t = buildPrompt({ contract: null, engine, person: { mode: 'none', images: [] }, products: [], relay: null, productName: '手镯', extraPrompt: '手镯再宽一点' });
-  assert.match(t, /长相明显不同/);
-  assert.match(t, /外观明显不同的近似款/);
-  assert.match(t, /场景/);
-  assert.match(t, /在不违反上面替换规则和合规要求的前提下/);
-  const t2 = buildPrompt({ contract: { edit_prompt: '严格编辑@视频1：人物替换为{{PERSON_REFS}}，商品替换为{{PRODUCT_REFS}}{{RELAY_REF}}' }, engine, person: { mode: 'asset', images: [{}, {}] }, products: [{}, {}], relay: { url: 'x' }, productName: '手镯' });
-  assert.match(t2, /图片1、图片2/);
-  assert.match(t2, /图片3、图片4/);
-  assert.match(t2, /图片5是上一镜头的最后一帧/);
+test('替换指令（D83）：画布式短草稿，@图片N 指代，产品以图为准、不写产品外观、不复述原片、不用否定句，背景默认不变', () => {
+  const engine = { refLabel: (i) => `@图片${i + 1}`, videoLabel: '@视频1', editOpen: '编辑' };
+  const t = buildPrompt({ engine, person: { mode: 'none', images: [] }, products: [], relay: null, productName: '手镯', extraPrompt: '手镯再宽一点' });
+  // 2026-12-17：没选人物 → 保留原视频里的人；没选背景图 → 保留原视频背景
+  assert.match(t, /^编辑@视频1，保持@视频1中的人物（长相、发型、体型）、人物动作、神态、口型、镜头运动、构图、节奏和背景场景不变。/);
+  assert.doesNotMatch(t, /另一位模特/, '不再默认换成陌生模特');
+  assert.match(t, /明显不同/, '没给产品图时产品照旧换成另一款');
+  assert.match(t, /补充要求：手镯再宽一点$/m);
+  assert.doesNotMatch(t, /【/, '不再是六段式模板');
+  assert.doesNotMatch(t, /不要|不得|不添加|禁止/, '草稿里没有否定句');
+  assert.ok(t.length < 400, `草稿要短（现在 ${t.length} 字）`);
+  // 有人物图 + 产品图 + 上一段末帧：编号按 人物 → 产品 → 末帧 排
+  const t2 = buildPrompt({ contract: { edit_prompt: '纯白色同款型简约裙装，保留首帧披白色毛绒披肩' }, engine, person: { mode: 'asset', images: [{}, {}] }, products: [{}, {}], relay: { url: 'x' }, productName: '裙子' });
+  assert.match(t2, /将@图片3、@图片4中的裙子替换进@视频1/);
+  assert.match(t2, /以@图片3、@图片4为准/);
+  assert.match(t2, /人物换成@图片1、@图片2中的人物/);
+  assert.match(t2, /@图片5是上一段的最后一帧/);
+  assert.doesNotMatch(t2, /纯白|同款型|披肩/, 'LLM 写的 edit_prompt 不再进视频提示词');
+  // 背景参考图：排在产品图后面、末帧前面；背景不再写进「保持不变」
+  const ts = buildPrompt({ engine, person: { mode: 'asset', images: [{}] }, products: [{}], relay: { url: 'x' }, scene: { url: 's' }, productName: '裙子' });
+  assert.match(ts, /把@视频1的背景换成@图片3中的场景/);
+  assert.match(ts, /@图片4是上一段的最后一帧/);
+  assert.doesNotMatch(ts, /背景场景不变/);
+  assert.doesNotMatch(ts, /人物（长相、发型、体型）/, '选了人物就不保留原人物');
+  const roles = imageRolesOf({ engine, person: { mode: 'asset', images: [{}] }, products: [{}], relay: { url: 'x' }, scene: { url: 's' }, productName: '裙子' });
+  assert.deepEqual(roles.map((r) => r.label), ['@图片1', '@图片2', '@图片3', '@图片4']);
+  assert.match(roles[2].role, /背景参考图/);
+  // 背景换相近场景是开关（EDIT_SCENE_MODE=similar）
+  const t3 = buildPrompt({ engine, person: { mode: 'none', images: [] }, products: [{}], relay: null, productName: '手镯', sceneMode: 'similar' });
+  assert.match(t3, /背景换成与@视频1同类型、氛围相近的场景/);
+  assert.doesNotMatch(t3, /背景场景不变/);
+  // HappyWan：参考@视频1（全能参考的写法）
+  const hw = buildPrompt({ engine: { ...engine, editOpen: '参考' }, person: { mode: 'none', images: [] }, products: [{}], relay: null, productName: '裙子' });
+  assert.match(hw, /^参考@视频1，/);
+  const plain = buildPrompt({ engine: { refLabel: (i) => `参考图${i + 1}`, videoLabel: '参考视频', editOpen: '参考' }, person: { mode: 'none', images: [] }, products: [{}], relay: null, productName: '裙子' });
+  assert.match(plain, /^以参考视频为母版，/);
+  assert.doesNotMatch(plain, /参考参考视频/);
+});
+
+test('提示词优化结果的硬校验（D83）：丢指代 / 多编号 / 超长 / 空 → 退回草稿', () => {
+  const o = { videoLabel: '@视频1', imageLabels: ['@图片1', '@图片2'], maxLen: 800 };
+  assert.equal(checkOptimizedPrompt('参考@视频1，将@图片1、@图片2中的裙子换上。', o), '');
+  assert.match(checkOptimizedPrompt('', o), /为空/);
+  assert.match(checkOptimizedPrompt('将@图片1、@图片2中的裙子换上。', o), /母版视频/);
+  assert.match(checkOptimizedPrompt('参考@视频1，将@图片1中的裙子换上。', o), /@图片2/);
+  assert.match(checkOptimizedPrompt('参考@视频1，将@图片1、@图片2、@图片3中的裙子换上。', o), /多出了不存在的参考图 @图片3/);
+  assert.match(checkOptimizedPrompt(`参考@视频1，@图片1、@图片2${'很'.repeat(900)}`, o), /过长/);
+  assert.match(checkOptimizedPrompt('【全局设定】参考@视频1，@图片1、@图片2', o), /分镜模板/);
+  // HappyWan 旧写法（HAPPYWAN_REF_STYLE=plain）同样能校验
+  assert.match(checkOptimizedPrompt('参考视频里换上参考图1、参考图4', { videoLabel: '参考视频', imageLabels: ['参考图1'] }), /参考图4/);
+});
+
+test('提示词优化（D83）：每次提交前带 skill 调 LLM；同一草稿只调一次；结果不合格退回草稿；网络错误交给队列重试', async () => {
+  const engine = { name: 'happywan', label: 'HappyWan', refLabel: (i) => `@图片${i + 1}`, videoLabel: '@视频1', editOpen: '参考', promptSkill: 'wan3-prompt-optimizer', promptMode: '全能参考' };
+  const calls = [];
+  let reply = { prompt: '参考@视频1，人物动作神态不变，将@图片1中的裙子换上身。', notes: 'ok' };
+  const S = {
+    cfg: { videoPrompt: { optimize: true, model: 'qwen-plus', maxLen: 800 } },
+    async llm(ctx, id, params, opts) { calls.push({ id, params, opts }); if (reply instanceof Error) throw reply; return reply; },
+  };
+  const logs = [];
+  const ctx = { log: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`) };
+  const st = {};
+  const roles = [{ label: '@图片1', role: '客户的裙子参考图' }];
+  const a = await optimizeVideoPrompt(S, ctx, { engine, draft: '草稿A @视频1 @图片1', roles, segIdx: 0, st, save: () => {} });
+  assert.equal(a.prompt, reply.prompt);
+  assert.equal(a.opt.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'videoPromptOptimize');
+  assert.match(calls[0].params.skillText, /万相3\.0 视频提示词优化/, 'skill 全文要一起发给 LLM');
+  assert.equal(calls[0].params.draft, '草稿A @视频1 @图片1');
+  // 同一份草稿（重试 / 让出 worker 后回来）不再重复调用
+  const a2 = await optimizeVideoPrompt(S, ctx, { engine, draft: '草稿A @视频1 @图片1', roles, segIdx: 0, st, save: () => {} });
+  assert.equal(a2.prompt, reply.prompt);
+  assert.equal(calls.length, 1);
+  // LLM 把编号写丢 → 退回草稿
+  reply = { prompt: '参考@视频1，换上裙子。' };
+  const b = await optimizeVideoPrompt(S, ctx, { engine, draft: '草稿B @视频1 @图片1', roles, segIdx: 1, st, save: () => {} });
+  assert.equal(b.prompt, '草稿B @视频1 @图片1');
+  assert.equal(b.opt.ok, false);
+  assert.ok(logs.some((l) => l.startsWith('WARN') && l.includes('@图片1')));
+  // 网络类错误：抛给队列重试，不跳过优化
+  const e = Object.assign(new Error('timeout'), { code: 'TIMEOUT' });
+  reply = e;
+  await assert.rejects(optimizeVideoPrompt(S, ctx, { engine, draft: '草稿C @视频1 @图片1', roles, segIdx: 2, st, save: () => {} }), /timeout/);
+  // 关掉开关就直接用草稿
+  const off = await optimizeVideoPrompt({ ...S, cfg: { videoPrompt: { optimize: false } } }, ctx, { engine, draft: '草稿D', roles, segIdx: 3, st, save: () => {} });
+  assert.equal(off.prompt, '草稿D');
+});
+
+test('两个 skill 都在、能读；Seedance / HappyWan 各用各的', async () => {
+  const { loadSkill } = await import('../src/prompts/skills/index.js');
+  assert.match(loadSkill('seedance-prompt-optimizer').text, /name: sd25-pe/);
+  assert.match(loadSkill('wan3-prompt-optimizer').text, /name: wan3-prompt-optimizer/);
+  assert.equal(loadSkill('nope'), null);
+  const sys = PROMPTS.videoPromptOptimize.build({ draft: 'x', skillTitle: 'T', skillText: 'SKILL-BODY', engineLabel: 'HappyWan', videoLabel: '@视频1', imageRoles: [{ label: '@图片1', role: '裙子参考图' }] }).system;
+  assert.match(sys, /<skill>\nSKILL-BODY\n<\/skill>/);
+  assert.match(sys, /产品外观只以参考图为准/);
+  assert.match(sys, /@图片1：裙子参考图/);
 });
 
 test('提示词：替换逻辑，优先级 合规 > 替换规则 > 补充需求，没有矛盾表述', () => {

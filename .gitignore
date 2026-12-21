@@ -12,9 +12,19 @@ client/release/
 !.env.example
 .DS_Store
 coverage/
+.segments-preview/
 
 # publish safety
 .workbuddy/
 docs-for-guide.tgz
 ref/lou3_pipeline_and_test.tgz
 *.tgz
+
+# 本地临时产物（不要进版本库）
+.tmp-test/
+.frames/
+.refcheck/
+/.repro-*
+/*.txt
+/scripts/_*.mjs
+/.svc-*

@@ -33,6 +33,8 @@ export function segmentStatus(s, t = now()) {
   if (s.status === 'paused') return { key: 'paused', text: '已暂停' };
   if (s.status === 'rendering') return s.redo ? { key: 'redo', text: '按你的要求重做中' } : { key: 'making', text: '制作中' };
   if (s.status === 'failed') return { key: 'failed', text: '没做出来，说一句可以重做' };
+  // 已经排上了（有在等的生成任务），只是同时做的段数满了 / 等配音排时间
+  if (s.queued) return { key: 'queued', text: s.redo ? '排队重做中 · 前面的段做完就开始' : '排队中 · 前面的段做完就开始' };
   return { key: 'todo', text: s.extra_prompt ? '还没开始 · 会按你的要求做' : '还没开始' };
 }
 
@@ -60,6 +62,8 @@ export function workStatus(S, p) {
   if (st === 'done') return { key: 'done', text: '已完成 · 可下载' };
   if (st === 'expired') return { key: 'done', text: '已过期' };
   if (p.settings?.paused) return { key: 'paused', text: '已暂停' };
+  if (p.settings?.needLooks) return { key: 'making', text: '等你给每套衣服选产品', looks: true };
+  if (p.settings?.needStyling) return { key: 'making', text: '等你确认造型（定妆照）', styling: true }; // 不算暂停：点「继续做」解决不了，要去制作页选
   const segs = S.db.all('SELECT status FROM segments WHERE project_id=?', p.id);
   const ok = segs.filter((x) => x.status === 'preview_ready').length;
   if (segs.length && ok === segs.length) return { key: 'making', text: '每段都好了 · 可以合成成片' };
@@ -70,6 +74,20 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   const { cfg, db, queue, providers, services: S, billing } = app.ctx;
   /** 合成中 / 有合成任务在跑：一律 409「正在合成，合好再改」 */
   const assertNotFinalizing = (p) => assertNotFinalizingIn(S, bad, p);
+  /** 按新设置重做这几段（和「重做这段」同一条路：每段单独排，接上一段末帧）；正在做的段不动，做完客户可以单独重做 */
+  const redoSegments = (p, ids) => {
+    let n = 0;
+    for (const id of ids) {
+      const seg = segRow(S, id);
+      if (!seg || ['pending', 'paused', 'waiting_credits', 'rendering'].includes(seg.status)) continue;
+      setSeg(S, seg.id, { status: 'rendering', redo: 1, approved: 0, final_status: null, final_candidate_id: null });
+      const prev = seg.idx > 0 ? db.get('SELECT c.last_frame_key k FROM segments s JOIN candidates c ON c.id=s.chosen_candidate_id WHERE s.project_id=? AND s.idx=?', p.id, seg.idx - 1)?.k : null;
+      S.flow.rerenderSegment(p.id, seg.id, { relayKey: cfg.video.relay ? prev : null });
+      S.emit(p.account_id, { type: 'segment', projectId: p.id, segmentId: seg.id });
+      n++;
+    }
+    return n;
+  };
 
   // —— 注册后第一屏：选行业（只出现一次，之后在「我的行业」改） ——
   app.post('/api/me/onboarding', async (req) => {
@@ -85,7 +103,9 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   const voicesOf = (accountId) => {
     const sys = (providers.tts.voices || []).map((v) => ({ id: v.id, name: v.name, kind: 'system' }));
     const mine = db.all("SELECT id, name FROM portraits WHERE account_id=? AND voice_status='ready'", accountId).map((x) => ({ id: `clone:${x.id}`, name: `${x.name}的声音`, kind: 'clone' }));
-    return [...mine, ...sys];
+    // 有说话视频、没复刻声音的人物：用视频里的声音（Seed-Audio 照着念，D96）
+    const talk = db.all("SELECT id, name FROM portraits WHERE account_id=? AND video_asset_id IS NOT NULL AND COALESCE(voice_status,'')!='ready'", accountId).map((x) => ({ id: `talk:${x.id}`, name: `${x.name}的声音${/说话视频/.test(x.name) ? '' : '（说话视频）'}`, kind: 'talk' }));
+    return [...mine, ...talk, ...sys];
   };
   app.get('/api/voices', async (req) => { const a = need(req); return { voices: voicesOf(a.id) }; });
   app.get('/api/mentions', async (req) => {
@@ -95,12 +115,14 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     const products = db.all('SELECT id, name, asset_ids FROM products WHERE account_id=? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 200', a.id).filter((x) => hit(x.name));
     const persons = db.all('SELECT id, name, asset_ids FROM portraits WHERE account_id=? ORDER BY updated_at DESC LIMIT 200', a.id).filter((x) => hit(x.name));
     const thumb = async (ids) => { const id = j(ids, [])[0]; if (!id) return null; try { return await S.url(S.asset(id).storage_key); } catch { return null; } };
+    // 人物没有照片（只传了说话视频）：用视频里截的正脸当缩略图（D96）
+    const personThumb = async (x) => (await thumb(x.asset_ids)) || await (async () => { const v = db.get('SELECT video_asset_id v FROM portraits WHERE id=?', x.id)?.v; if (!v) return null; try { const fk = S.asset(v).meta?.frameKey; return fk ? await S.url(fk) : null; } catch { return null; } })();
     // @场景：素材库里认过的场景图；@文案：文案库里的稿子
     const scenes = db.all("SELECT id, name, meta, storage_key FROM assets WHERE account_id=? AND kind='scene' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 200", a.id).filter((x) => hit(x.name));
     const scripts = db.all('SELECT id, name, text FROM script_lib WHERE account_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 200', a.id).filter((x) => hit(x.name));
     return {
       products: await Promise.all(products.slice(0, 30).map(async (x) => ({ id: x.id, name: x.name, thumb: await thumb(x.asset_ids) }))),
-      persons: await Promise.all(persons.slice(0, 30).map(async (x) => ({ id: x.id, name: x.name, thumb: await thumb(x.asset_ids) }))),
+      persons: await Promise.all(persons.slice(0, 30).map(async (x) => ({ id: x.id, name: x.name, thumb: await personThumb(x) }))),
       scenes: await Promise.all(scenes.slice(0, 30).map(async (x) => ({ id: x.id, name: x.name, thumb: await S.url(x.storage_key), sub: j(x.meta, {}).desc ? '已认过' : '还没认' }))),
       scripts: scripts.slice(0, 30).map((x) => ({ id: x.id, name: x.name, sub: `${String(x.text).slice(0, 18)}…` })),
       voices: voicesOf(a.id).filter((v) => hit(v.name)).slice(0, 30),
@@ -265,6 +287,15 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
    * 进入确认要求页（09b）时把这条原视频存下来（2026-12-09 19:19 更正：详情页不下载）。
    * 幂等：已存好直接返回 ready；正在下就返回 downloading；不扣积分、不调 AI。
    */
+  /**
+   * 列表/详情页调用：把还没存到本地的对标原视频补进后台预取队列（幂等，不扣积分、不调 AI）。
+   * 新找到的对标由找爆款任务落库后自动排；这里兜底老作品和上次失败后重新打开列表的情况。
+   */
+  app.post('/api/projects/:id/benchmarks/prefetch', async (req) => {
+    const p = own(req);
+    const queued = S.flow.prefetchMissing?.(p.id) || 0;
+    return { queued };
+  });
   app.post('/api/projects/:id/benchmarks/:bid/fetch-source', async (req) => {
     const p = own(req);
     const bm = db.get('SELECT * FROM benchmarks WHERE id=? AND project_id=?', req.params.bid, p.id);
@@ -273,8 +304,8 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     if (p.state !== 'ready' || bm.status !== 'selected') throw bad('先选好用哪一条，再存原视频');
     const item = j(bm.item, {});
     if (item.saved?.key) return { saved: { status: 'ready' } };
-    const job = S.flow.active(p.id, 'fetch_source');
-    if (job && j(job.payload, {}).benchmarkId === bm.id && ['queued', 'running', 'waiting'].includes(job.status)) return { saved: { status: 'downloading' } };
+    const job = S.flow.activeBenchmark?.(p.id, ['fetch_source', 'prefetch_benchmark'], bm.id);
+    if (job) return { saved: { status: 'downloading' } };
     if ((item.saved?.tries || 0) >= 3) return { saved: { status: 'failed' } };
     patchBenchmarkItem(S, bm.id, (cur) => (cur.saved?.key ? null : { ...cur, saved: { downloading: true, at: now(), tries: (cur.saved?.tries || 0) } }));
     S.flow.fetchSource(p.id, bm.id);
@@ -291,6 +322,74 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
       S.updateProject(p.id, { state: 'choosing', selected_benchmark_id: null });
     });
     return { project: await projectView(S, p.id) };
+  });
+  /**
+   * 导出剪映工程（D98）：无字版 + 字幕花字计划 → 剪映草稿（每条字 / 花字 / 标签 / 箭头 / 彩带都是能改的层），打成 zip。
+   * root = 客户电脑上剪映的「草稿位置」（剪映 → 设置 → 草稿位置）：草稿里的素材路径要写成那下面的路径，剪映才找得到。
+   */
+  app.get('/api/projects/:id/jianying.zip', async (req, reply) => {
+    const p = own(req);
+    const root = String(req.query.root || '').trim();
+    if (!root || root.length > 300 || /[\r\n"<>|?*]/.test(root)) throw bad('先填剪映的「草稿位置」（剪映 → 设置 → 草稿位置，复制那一串路径）');
+    const rows = db.all("SELECT * FROM renders WHERE project_id=? AND status='succeeded' ORDER BY version DESC", p.id);
+    const r = rows.find((x) => (req.query.render ? x.id === req.query.render : true) && j(x.options, {})?.planKey && j(x.options, {})?.cleanKey);
+    if (!r) throw notFound('这条成片没有无字版和字幕花字计划，导不了剪映工程（口播作品重新合成一次就有）');
+    const o = j(r.options, {});
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { spawn } = await import('node:child_process');
+    const dir = S.tmpDir('jianying');
+    try {
+      const video = await S.localCopy(o.cleanKey, dir);
+      const plan = JSON.parse(readFileSync(await S.localCopy(o.planKey, dir), 'utf8'));
+      // 标签小图标：产品第一张图裁成方块（和合成时一样）
+      const aid = p.product?.assetIds?.[0];
+      if (aid && plan.items.some((x) => x.type === 'label' && x.icon)) {
+        try {
+          const { ffmpeg } = await import('@lj/media');
+          const icon = join(dir, 'label_icon.png');
+          await ffmpeg(['-i', await S.localCopy(S.asset(aid, p.account_id).storage_key, dir), '-vf', "crop='min(iw,ih)':'min(iw,ih)',scale=160:160", icon]);
+          for (const x of plan.items) if (x.icon) x.icon.file = icon;
+        } catch (_) { for (const x of plan.items) delete x.icon; }
+      } else for (const x of plan.items) delete x.icon;
+      const planFile = join(dir, 'plan.json');
+      writeFileSync(planFile, JSON.stringify(plan));
+      const name = `${safeName(p.name).slice(0, 40)}（灵感引擎 v${r.version}）`;
+      const out = join(dir, 'jianying.zip');
+      const { fileURLToPath } = await import('node:url');
+      const here = join(fileURLToPath(import.meta.url), '..');
+      const script = join(here, '..', '..', 'tools', 'jianying', 'make_draft.py');
+      const fx = join(here, '..', '..', 'assets', 'overlay');
+      const args = [script, '--plan', planFile, '--video', video, '--fx-dir', fx, '--name', name, '--root', root, '--work', join(dir, 'work'), '--out', out];
+      const res = await new Promise((resolve) => {
+        const c = spawn(cfg.jianying?.python || 'python3', args, { env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true });
+        let so = '', se = '';
+        c.stdout.on('data', (d) => { so += d; }); c.stderr.on('data', (d) => { se += d; });
+        const t = setTimeout(() => c.kill('SIGKILL'), 180e3);
+        c.on('error', (e) => { clearTimeout(t); resolve({ code: -1, so, se: String(e.message) }); });
+        c.on('close', (code) => { clearTimeout(t); resolve({ code, so, se }); });
+      });
+      if (res.code !== 0) { req.log?.warn?.({ se: res.se.slice(-1500) }, 'jianying export failed'); throw new AppError(ERR.PROVIDER_ERROR, '剪映工程没生成出来，稍后再试或联系我们'); }
+      const buf = readFileSync(out);
+      reply.header('content-type', 'application/zip');
+      reply.header('content-disposition', `attachment; filename="jianying.zip"; filename*=UTF-8''${encodeURIComponent(name)}.zip`);
+      return reply.send(buf);
+    } finally { S.rmTmp(dir); }
+  });
+  /** 无字版下载（D98）：从存储拉下来再发给浏览器（TOS 预签名地址后面加 &download=1 会签名不对，12-20 线上打不开） */
+  app.get('/api/projects/:id/renders/:rid/clean.mp4', async (req, reply) => {
+    const p = own(req);
+    const r = db.get("SELECT * FROM renders WHERE id=? AND project_id=? AND status='succeeded'", req.params.rid, p.id);
+    const key = r ? j(r.options, {})?.cleanKey : null;
+    if (!key) throw notFound('这条成片没有无字版');
+    const { createReadStream } = await import('node:fs');
+    const dir = S.tmpDir('clean');
+    const file = await S.localCopy(key, dir);
+    const st = createReadStream(file);
+    st.on('close', () => S.rmTmp(dir));
+    reply.header('content-type', 'video/mp4');
+    reply.header('content-disposition', `attachment; filename="clean.mp4"; filename*=UTF-8''${encodeURIComponent(`${safeName(p.name)}-无字版`)}.mp4`);
+    return reply.send(st);
   });
   /** 成片打包下载（22 屏）：视频 + 封面 + 标题和话题，一个 zip */
   app.get('/api/projects/:id/download.zip', async (req, reply) => {
@@ -335,16 +434,20 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   app.post('/api/projects/:id/bgm', async (req, reply) => {
     const p = own(req);
     const mode = String(req.body?.mode || '');
-    if (!['original', 'none', 'licensed'].includes(mode)) throw bad('不认识的音乐选项');
+    if (!['original', 'none', 'licensed', 'upload'].includes(mode)) throw bad('不认识的音乐选项');
     const assetId = req.body?.assetId;
-    if (assetId) { try { S.asset(assetId, p.account_id); } catch (_) { throw notFound('这段音乐不在你的素材里'); } }
-    // 只在「已出片」的作品上换音乐；正在合成的等它合完（不改状态、不排重复任务）
+    if (mode === 'upload' && !assetId) throw bad('先上传一段音乐');
+    if (assetId) { try { if (S.asset(assetId, p.account_id).kind !== 'bgm') throw new Error('kind'); } catch (_) { throw notFound('这段音乐不在你的素材里'); } }
+    // 正在合成的等它合完（不改状态、不排重复任务）
     const busy = S.flow.active(p.id, 'finalize') || S.flow.active(p.id, 'compose');
     if (busy) throw Object.assign(bad('正在合成，合好再换音乐'), { statusCode: 409 });
-    if ((p.state || '') !== 'done') throw bad('这条还在制作，等出片后再换音乐');
-    S.patchSettings(p.id, { bgm: assetId ? { mode, assetId } : { mode } });
-    S.updateProject(p.id, { state: 'finalizing' });
-    S.flow.finalize(p.id, { backTo: 'done' });
+    // D85：制作中也能选音乐（只记下来，点「合成成片」时用）；已出片的换音乐 = 只换音乐重新合成
+    const bgm = { mode, ...(assetId ? { assetId } : {}), ...(mode === 'original' && req.body?.acceptResidue ? { acceptResidue: true } : {}) };
+    S.patchSettings(p.id, { bgm });
+    if ((p.state || '') === 'done') {
+      S.updateProject(p.id, { state: 'finalizing' });
+      S.flow.finalize(p.id, { backTo: 'done' });
+    }
     return { project: await projectView(S, p.id) };
   });
   /** 批量做：勾选多条，共用一个补充框一起开始，每条各自一张作品卡 */
@@ -508,6 +611,130 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     }
     throw bad('要改哪里？');
   });
+  /**
+   * 背景和人物（2026-12-17，所有视频）：背景换成哪张图、人物换成谁。
+   * 背景不选 = 换成相近的场景（默认）；'keep' = 保持原视频的背景；人物不选 = 保留原视频里的人。
+   * body: { scene?: assetId|'keep'|null, person?: portraitId|null, redo?: true }  ——只传要改的那一项
+   *    已经开始做视频的段：必须带 redo: true，已开始过的段全部按新设置重做（按视频重新计费）
+   */
+  app.put('/api/projects/:id/refs', async (req) => {
+    const p = own(req);
+    assertNotFinalizing(p);
+    const b = req.body || {};
+    const patch = {};
+    const settings = { ...p.settings };
+    let changed = false;
+    if ('scene' in b) {
+      const keep = b.scene === 'keep';
+      const id = b.scene && !keep ? String(b.scene) : null;
+      if (id && !db.get("SELECT id FROM assets WHERE id=? AND account_id=? AND kind='scene' AND deleted_at IS NULL", id, p.account_id)) throw bad('这张背景图不能用，换一张吧');
+      if ((settings.sceneRef?.assetId || null) !== id || !!settings.sceneKeep !== keep) changed = true;
+      if (id) settings.sceneRef = { assetId: id, source: 'card' }; else delete settings.sceneRef;
+      if (keep) settings.sceneKeep = true; else delete settings.sceneKeep;
+      patch.settings = settings;
+    }
+    if ('person' in b) {
+      const id = b.person ? String(b.person) : null;
+      if (id && !db.get('SELECT id FROM portraits WHERE id=? AND account_id=?', id, p.account_id)) throw bad('这个人物不能用，换一个吧');
+      if ((p.person?.portraitId || null) !== id) changed = true;
+      patch.person = id ? { portraitId: id } : null;
+    }
+    if (!Object.keys(patch).length) throw bad('要换背景还是人物？');
+    const started = db.all('SELECT id, status FROM segments WHERE project_id=? ORDER BY idx', p.id).filter((x) => !['pending', 'paused', 'waiting_credits'].includes(x.status));
+    if (changed && started.length && !b.redo) throw Object.assign(bad(`已经开始做了，换了要重做已经开始的 ${started.length} 段`), { statusCode: 409 });
+    S.updateProject(p.id, patch);
+    const redo = changed && started.length ? redoSegments(p, started.map((x) => x.id)) : 0;
+    const busy = started.filter((x) => x.status === 'rendering').length;
+    return { changed, redo, busy, project: await projectView(S, p.id) };
+  });
+  /**
+   * 变装视频：给每一套衣服选穿哪件（2026-12-17）。
+   * body: { items: { "<套号>": { kind: 'product', productId } | { kind: 'plain' } } }  ——只传要改的套，其余沿用
+   *    或 { allSame: productId }  ——「全部用这一件做」（变装前那套仍是普通衣服）
+   *    已经开始做视频（锁定）后再改：必须带 redo: true，只重做穿这几套的段（按视频重新计费）
+   */
+  // —— 卡点变装整条生成：造型方案（2026-12-18 D94）——
+  const stylingOf = (p) => { if (!p.storyboard?.outfitWhole || !p.styling?.looks?.length) throw bad('这条作品没有造型方案'); return p.styling; };
+  const videoStarted = (p) => !!db.get("SELECT id FROM candidates WHERE project_id=? AND remote_task_id IS NOT NULL LIMIT 1", p.id);
+  /** 改背景 / 开头动作的文字（影响视频；已开始做视频后再改，要在分段上点「重做这段」才生效） */
+  app.put('/api/projects/:id/styling', async (req) => {
+    const p = own(req);
+    assertNotFinalizing(p);
+    const st = stylingOf(p);
+    const b = req.body || {};
+    const next = { ...st };
+    if (typeof b.scene === 'string') next.scene = b.scene.trim().slice(0, 600);
+    if (typeof b.opening === 'string') next.opening = b.opening.trim().slice(0, 800);
+    S.updateProject(p.id, { styling: next });
+    return { project: await projectView(S, p.id), videoStarted: videoStarted(p) };
+  });
+  /** 改某一套的造型文字并重出这张定妆照（约 0.25 元） */
+  app.post('/api/projects/:id/styling/looks/:lookId', async (req) => {
+    const p = own(req);
+    assertNotFinalizing(p);
+    const st = stylingOf(p);
+    const id = Number(req.params.lookId);
+    const lk = st.looks.find((x) => Number(x.lookId) === id);
+    if (!lk) throw notFound('没有这一套');
+    if (lk.imageStatus === 'generating') throw bad('这张正在出，稍等一下');
+    const text = typeof req.body?.styleText === 'string' ? req.body.styleText.trim().slice(0, 600) : lk.styleText;
+    S.updateProject(p.id, { styling: { ...st, looks: st.looks.map((x) => (Number(x.lookId) === id ? { ...x, styleText: text, imageStatus: 'pending', error: null } : x)) } });
+    S.flow.styling(p.id);
+    return { project: await projectView(S, p.id) };
+  });
+  /** 确认造型：开始做视频 */
+  app.post('/api/projects/:id/styling/confirm', async (req) => {
+    const p = own(req);
+    assertNotFinalizing(p);
+    const st = stylingOf(p);
+    const notReady = st.looks.filter((x) => x.imageStatus !== 'ready');
+    if (notReady.length) throw bad(`还有 ${notReady.length} 张定妆照没出好`);
+    S.updateProject(p.id, { styling: { ...st, confirmedAt: Date.now() } });
+    S.patchSettings(p.id, { needStyling: false });
+    S.flow.stylingReady(p.id);
+    return { project: await projectView(S, p.id) };
+  });
+  app.put('/api/projects/:id/looks', async (req) => {
+    const p = own(req);
+    assertNotFinalizing(p);
+    const looks = p.storyboard?.looks;
+    if (!looks?.detected) throw bad('这条视频没有换装，不用选');
+    const ids = looks.items.map((x) => String(x.id));
+    const prev = p.look_map?.items || {};
+    const body = req.body || {};
+    let items;
+    if (body.allSame) {
+      if (!S.productSnapshot(p.account_id, String(body.allSame))) throw bad('这个产品不能用，换一个吧');
+      items = Object.fromEntries(looks.items.map((x) => [String(x.id), x.role === '变装前' ? { kind: 'plain' } : { kind: 'product', productId: String(body.allSame) }]));
+    } else {
+      const inItems = body.items && typeof body.items === 'object' ? body.items : null;
+      if (!inItems || !Object.keys(inItems).length) throw bad('给每一套选好穿哪件');
+      items = { ...prev };
+      for (const [k, v] of Object.entries(inItems)) {
+        if (!ids.includes(String(k))) throw bad('没有这一套');
+        if (v?.kind === 'plain') items[k] = { kind: 'plain' };
+        else if (v?.kind === 'product' && S.productSnapshot(p.account_id, String(v.productId || ''))) items[k] = { kind: 'product', productId: String(v.productId) };
+        else throw bad('这个产品不能用，换一个吧');
+      }
+    }
+    const missing = looks.items.filter((x) => !items[String(x.id)]);
+    if (missing.length) throw bad(`第 ${missing.map((x) => x.id).join('、')} 套还没选`);
+    if (!Object.values(items).some((x) => x.kind === 'product')) throw bad('至少要有一套穿你的产品');
+    const locked = !!p.look_map?.lockedAt;
+    const changed = ids.filter((k) => JSON.stringify(prev[k] || null) !== JSON.stringify(items[k]));
+    if (locked && changed.length && !body.redo) throw Object.assign(bad('已经开始做了，换这一套要重做穿它的那几段'), { statusCode: 409 });
+    S.setLookMap(p.id, items, 'customer');
+    // 卡点变装整条生成：换了某套穿哪件，造型方案和定妆照作废，重新出（还没确认才这样；确认后改要重做视频）
+    if (p.storyboard?.outfitWhole && changed.length && !p.styling?.confirmedAt) { S.updateProject(p.id, { styling: null }); S.patchSettings(p.id, { needStyling: false }); }
+    let redo = 0;
+    if (locked && changed.length) {
+      // 只重做「穿了改动那几套」、且已经开始做过的段；还没开始的段轮到它时自然按新的做
+      const ids = db.all('SELECT id FROM segments WHERE project_id=? ORDER BY idx', p.id).map((r) => segRow(S, r.id)).filter((seg) => (seg.look_spans || []).some((x) => changed.includes(String(x.look)))).map((x) => x.id);
+      redo = redoSegments(p, ids);
+    }
+    S.flow.looksReady(p.id);
+    return { changed: changed.length, redo, project: await projectView(S, p.id) };
+  });
   /** 整条改了之后：已好的段也按新要求重做 */
   app.post('/api/projects/:id/revise/redo-done', async (req) => {
     const p = own(req);
@@ -533,7 +760,8 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
       const bm = p.selected_benchmark_id ? db.get('SELECT item FROM benchmarks WHERE id=?', p.selected_benchmark_id) : null;
       out.push({
         id: p.id, name: p.name, state: p.state, status: st, createdAt: p.created_at, updatedAt: p.updated_at,
-        cover: rd?.cover_key ? await S.url(rd.cover_key) : j(bm?.item, {})?.cover || p.cover || null,
+        // 封面：成片封面 > 自己存的原视频封面（看原视频时 / 确认页存的）> 抖音的封面地址（会过期，最后才用）
+        cover: await (async () => { const it = j(bm?.item, {}) || {}; const key = rd?.cover_key || p.storyboard?.source?.coverKey || it.saved?.coverKey; if (key) { try { return await S.url(key); } catch (_) {} } return it.cover || p.cover || null; })(),
         downloadUrl: rd?.video_key ? `${await S.url(rd.video_key)}&download=1` : null, title: sc?.title ? `${sc.title} ${(sc.hashtags || []).join(' ')}` : '',
         localSaved: !!rd?.local_path, expiresAt: p.expires_at, daysLeft: p.expires_at ? Math.max(0, Math.ceil((p.expires_at - now()) / 86400e3)) : null,
       });
