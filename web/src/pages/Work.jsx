@@ -3,7 +3,7 @@
 // 界面只讲结果和下一步，不讲正在怎么做；刷新 / 重开后状态完整恢复（数据全在服务端，推送 + 轮询兜底）。
 import ScriptPlanTip from '../components/ScriptPlanTip.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { Heart, Clock, Play, Pause, Check, Wand2, RefreshCw, ListChecks, Download, Copy, RotateCcw, HardDriveDownload, FolderOpen, Volume2, ChevronDown, ChevronRight, Coins, Clapperboard, X } from 'lucide-react';
 import { get, post, put, patch } from '../lib/api.js';
 import { useApp, useProjectLive } from '../lib/store.jsx';
@@ -18,19 +18,40 @@ import { count, secs } from '../lib/format.js';
 
 const active = (p, types) => p.jobs.some((j) => types.includes(j.type) && ['queued', 'running', 'waiting'].includes(j.status));
 
+const VIDEO_TYPES = [
+  { key: 'outfit', label: '卡点变装', desc: '音乐卡点换多套衣服' },
+  { key: 'talk', label: '出镜口播', desc: '真人露脸说，讲干货或带货' },
+  { key: 'product', label: '商品换物', desc: '只换产品或不露脸展示' },
+];
+
 export default function Work() {
   const { id } = useParams();
+  const loc = useLocation();
+  const navigate = useNavigate();
   const [p, setP] = useState(null);
   const [err, setErr] = useState(null);
   const load = useCallback(() => get(`/api/projects/${id}`).then((r) => { setP(r.project); setErr(null); }).catch(setErr), [id]);
   useEffect(() => { setP(null); load(); }, [load]);
   useProjectLive(id, load);
+  const view = new window.URLSearchParams(loc.search).get('view');
+  const finalizingNow = p?.state === 'finalizing' || (p?.jobs || []).some((j) => ['finalize', 'compose'].includes(j.type) && ['queued', 'running', 'waiting'].includes(j.status));
+  const everFinalizing = useRef(false);
+  // 从成片页 ?view=making 过来：重新合成完（重新走了一次「合成成片」）就自动回到成片页，不停在制作页
+  useEffect(() => {
+    if (view !== 'making') { everFinalizing.current = false; return; }
+    if (finalizingNow) { everFinalizing.current = true; return; }
+    if (everFinalizing.current && p?.state === 'done') { everFinalizing.current = false; navigate(`/works/${id}`, { replace: true }); }
+  }, [view, finalizingNow, p?.state, id, navigate]);
   if (err) return <ErrorState error={err} onRetry={load} />;
   if (!p) return <div className="col"><Skeleton h={40} w={320} /><Skeleton h={420} /></div>;
   const props = { p, reload: load };
   if (p.state === 'finding' || p.state === 'choosing' || !p.state) return <Find {...props} />;
   if (p.state === 'ready') return <Confirm {...props} />;
-  if (p.state === 'done' || p.state === 'expired') return <Done {...props} />;
+  if (p.state === 'done' || p.state === 'expired') {
+    // 成片页里点了「重做这段」：同一屏切回制作进度，看它一段段重做、再合成
+    if (p.state === 'done' && view === 'making') return <Making {...props} />;
+    return <Done {...props} />;
+  }
   return <Making {...props} />;
 }
 
@@ -63,6 +84,20 @@ function Confirm({ p, reload }) {
   const cover = bm?.saved?.coverUrl || bm?.item?.cover || '';
   const [gaveUp, setGaveUp] = useState(false); // 存了 3 次都没成：不再给「过会儿再试」，开始做时会重新下载
   const saved = bm?.saved?.status || 'none';
+  const parsing = saved === 'none' || saved === 'downloading';
+  // 视频类型三选一：选了会更快，不选也行；点一下立刻存
+  const [vt, setVtState] = useState(p.videoType || '');
+  const vtRef = useRef(p.videoType || '');
+  const vtSeq = useRef(0);
+  const setVt = (v) => { vtRef.current = v; setVtState(v); };
+  const chooseVt = async (key) => {
+    const prev = vtRef.current;
+    const next = prev === key ? '' : key;
+    const seq = ++vtSeq.current;
+    setVt(next);
+    try { await put(`/api/projects/${p.id}/video-type`, { videoType: next }); }
+    catch (e) { if (vtSeq.current === seq) { setVt(prev); toastError(e); } }
+  };
   // 进入确认要求页：排一次下载（幂等），开工时直接用这份
   useEffect(() => {
     if (!bm?.id) return;
@@ -75,14 +110,21 @@ function Confirm({ p, reload }) {
   const prodCount = new Set([...String(brief || '').matchAll(/\]\(product:([\w:.-]+)\)/g)].map((m) => m[1])).size;
   const outfitTip = !!bm?.outfitHint && prodCount < 2;
   const cap = saved === 'ready' ? '原视频已经存好，开始做时直接用，不用再下载'
-    : saved === 'downloading' ? '正在存原视频，开始做时直接用'
-      : saved === 'failed' ? '这条原视频暂时打不开：可能被作者删了或设成了私密。还没开始花积分，建议换一条。'
-        : '这里只放封面：不下载、不在这里播原片；想看就点「去抖音看原视频」。';
+    : saved === 'failed' ? '这条原视频暂时打不开：可能被作者删了或设成了私密。还没开始花积分，建议换一条。'
+      : '正在把原视频存下来，存好后开始做时直接用';
   return (
     <div className="confirm2">
       <div className="confirm2-l">
         <div className="vf confirm2-cover">
           {cover ? <><span className="vf-nocover">封面暂时加载不出来</span><img src={cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} /></> : <div className="pick-nocover">暂无封面</div>}
+          {parsing && (
+            <div style={{ position: 'absolute', inset: 0, zIndex: 3, display: 'grid', placeItems: 'center', textAlign: 'center', background: 'rgba(11,11,16,.58)' }}>
+              <div>
+                <span className="spinner" />
+                <div className="sm" style={{ marginTop: 8 }}>正在解析视频…</div>
+              </div>
+            </div>
+          )}
         </div>
         <div className="confirm2-lrow">
           <span className="sm ellipsis">选中的爆款{bm?.item?.title ? ` · ${bm.item.title}` : ''}</span>
@@ -98,6 +140,24 @@ function Confirm({ p, reload }) {
       <div className="confirm2-r">
         <div className="h3">确认一下要求</div>
         <div className="xs muted">要改就写一句，打 @ 选产品 / 人物 / 声音；不改就按这个做。</div>
+        <div>
+          <div className="sm" style={{ fontWeight: 600 }}>先选这条对标的视频类型（选了会更快，不选也行）</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, marginTop: 8 }}>
+            {VIDEO_TYPES.map((v) => {
+              const on = vt === v.key;
+              return (
+                <button key={v.key} type="button" aria-pressed={on} onClick={() => chooseVt(v.key)}
+                  style={{ textAlign: 'left', padding: '10px 12px', borderRadius: 12, cursor: 'pointer', background: on ? 'rgba(124,108,255,.18)' : 'rgba(255,255,255,.03)', border: `1px solid ${on ? 'rgba(124,108,255,.75)' : 'var(--border)'}`, color: 'var(--text)' }}>
+                  <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                    <b className="sm">{v.label}</b>
+                    {on && <Check size={14} style={{ color: 'var(--lav)' }} />}
+                  </div>
+                  <div className="xs faint" style={{ marginTop: 3, lineHeight: 1.5 }}>{v.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
         <div className="confirm2-box">
           <Composer value={brief} onChange={onBrief} onNew={(k, ins) => bridge.current?.open(k, ins)} placeholder="要改就写一句，打 @ 选产品 / 人物 / 声音。不改就按这个做。" />
           <div className="confirm2-bar">
@@ -122,7 +182,7 @@ function Confirm({ p, reload }) {
             <AsyncButton size="lg" onClick={async () => { await post(`/api/projects/${p.id}/unuse`); reload(); }}>换一条</AsyncButton>
             <AsyncButton variant="primary" size="lg" onClick={async () => {
               clearTimeout(saveT.current);
-              try { await post(`/api/projects/${p.id}/start`, { brief }); reload(); }
+              try { await post(`/api/projects/${p.id}/start`, { brief, videoType: vtRef.current }); reload(); }
               catch (e) { if (e.code === 'INSUFFICIENT_CREDITS' || e.status === 402) { setPay(true); toast({ kind: 'warning', title: '积分不够，充值后再开始' }); } else toastError(e); }
             }}>就按这个做</AsyncButton>
           </div>

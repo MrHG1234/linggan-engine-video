@@ -1,14 +1,22 @@
 // 一键做爆款（补充说明 2）的接口：注册选行业、@ 提及、我的产品、作品（找爆款 → 用这条做 → 确认要求 → 一段段做 → 边做边改 → 合成成片）、我的作品。
 import { id as newId, now, j } from '../db/index.js';
-import { AppError, ERR, INDUSTRIES, normalizeIndustries } from '@lj/shared';
+import { AppError, ERR, INDUSTRIES, normalizeIndustries, isRetryableCode } from '@lj/shared';
 import { parseBrief, briefForModel, inferGoal, speedDelta } from '../mentions.js';
 import { latestScript } from '../pipeline/script.js';
 import { segRow, setSeg, segVoiceHash } from '../pipeline/render.js';
 import { customerJob, validVoiceId } from '../services.js';
 import { customerError } from '../customer-text.js';
 import { patchBenchmarkItem } from '../pipeline/fetch-source.js';
+import { parseDouyinLink } from '../pipeline/benchmark-link.js';
 
 const bad = (msg) => new AppError(ERR.BAD_INPUT, msg);
+/** 视频类型（P1-6）：'' = 不指定（系统自己判断）；outfit = 卡点变装 / talk = 出镜口播 / product = 商品换物 */
+export const VIDEO_TYPES = ['', 'outfit', 'talk', 'product'];
+export function normalizeVideoType(raw) {
+  const v = raw === undefined || raw === null ? '' : String(raw);
+  if (!VIDEO_TYPES.includes(v)) throw bad('视频类型不认识，请重新选一下');
+  return v;
+}
 const notFound = (msg = '不存在') => Object.assign(new AppError('NOT_FOUND', msg), { statusCode: 404 });
 /** 作品名：优先产品名，其次这句话的前 12 个字，绝不用日期（23 屏的卡上要看得懂） */
 function titleOf(raw, m) {
@@ -41,20 +49,25 @@ export function segmentStatus(s, t = now()) {
 /** 作品在「我的作品」「最近作品」里的状态 */
 /**
  * 制作中途没做下去（最近一次 make 失败、且没有在跑的）：给客户看原因，点「继续做 / 重试」走 /resume 重新排
- * @returns {{ error: string } | null}
+ * @returns {{ error: string, code: string|null, retryable: boolean } | null}
  */
 export function failedOf(S, p) {
   if ((p.state || '') !== 'making' || p.settings?.paused || p.settings?.needCredits) return null;
   const last = S.db.get("SELECT status, error, error_code FROM jobs WHERE project_id=? AND type='make' AND parent_id IS NULL ORDER BY created_at DESC LIMIT 1", p.id);
   if (last?.status !== 'failed') return null;
   if (S.db.get("SELECT id FROM jobs WHERE project_id=? AND parent_id IS NULL AND status IN ('queued','running','waiting') LIMIT 1", p.id)) return null;
-  return { error: customerError(last.error_code, last.error) || '这一步没做成' };
+  return {
+    error: customerError(last.error_code, last.error) || '这一步没做成',
+    code: last.error_code || null,
+    retryable: isRetryableCode(last.error_code),
+  };
 }
 
 export function workStatus(S, p) {
   const st = p.state || 'choosing';
   if (p.settings?.needCredits) return { key: 'paused', text: '余额不足，充值后继续', credits: true };
-  if (failedOf(S, p)) return { key: 'paused', text: '没做下去 · 点「继续做」重试', failed: true };
+  const failed = failedOf(S, p);
+  if (failed) return { key: 'failed', text: '没做下去', failed: true, retryable: failed.retryable };
   if (st === 'finding') { const fp = p.settings?.findProgress; return { key: 'making', text: fp?.picked ? `正在找爆款 · 已找到 ${fp.picked} 条` : '正在找爆款' }; }
   if (st === 'choosing') return { key: 'making', text: '等你选爆款' };
   if (st === 'ready') return { key: 'making', text: '等你确认要求' };
@@ -230,23 +243,49 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   });
   app.delete('/api/products/:id', async (req) => { const a = need(req); db.run('UPDATE products SET deleted_at=? WHERE id=? AND account_id=?', now(), req.params.id, a.id); return { ok: true }; });
 
+  /** 建一条作品（字段与 POST /api/works 一致）：只写库 + 应用补充需求，不排任务、不扣费 */
+  const createWork = (a, raw) => {
+    const inds = industriesOf(a);
+    if (!inds.length) throw bad('先告诉我们你做哪一行');
+    const rawStr = String(raw || '').slice(0, 2000);
+    const { text } = parseBrief(rawStr);
+    const pid = newId('prj');
+    const about = j(a.settings, {}).about || '';
+    db.run('INSERT INTO projects(id,account_id,name,industry,goal,brief,platform,stage,auto_mode,settings,product,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      pid, a.id, '新作品', inds.join('、'), inferGoal(text), rawStr, 'douyin', 'keywords', 1, { bgm: { mode: 'original' }, subtitles: true, about }, {}, 'finding', now(), now());
+    const m = S.applyBrief(pid, rawStr, { clearMissing: true });
+    db.run('UPDATE projects SET name=? WHERE id=?', titleOf(rawStr, m), pid);
+    return pid;
+  };
+
   // —— 一键做爆款：点了主按钮才开始找（绝不提前偷偷开始） ——
   app.post('/api/works', async (req) => {
     const a = need(req);
     const inds = industriesOf(a);
     if (!inds.length) throw bad('先告诉我们你做哪一行');
     const raw = String(req.body?.brief || '').slice(0, 2000);
-    const { text, mentions: m0 } = parseBrief(raw);
+    const { mentions: m0 } = parseBrief(raw);
     // 先校验 @ 的声音再建作品（失败什么都不写，不留半截「新作品」）
     if (m0.voices[0]) { try { validVoiceId(S, a.id, m0.voices[0].id); } catch (_) { throw bad('这个声音不能用，换一个吧'); } }
-    const pid = newId('prj');
-    const about = j(a.settings, {}).about || '';
-    db.run('INSERT INTO projects(id,account_id,name,industry,goal,brief,platform,stage,auto_mode,settings,product,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      pid, a.id, '新作品', inds.join('、'), inferGoal(text), raw, 'douyin', 'keywords', 1, { bgm: { mode: 'original' }, subtitles: true, about }, {}, 'finding', now(), now());
-    const m = S.applyBrief(pid, raw, { clearMissing: true });
-    db.run('UPDATE projects SET name=? WHERE id=?', titleOf(raw, m), pid);
+    const pid = createWork(a, raw);
     S.setFindProgress(pid, { status: 'queued', text: '正在为你找爆款', picked: 0, target: 5 });
     S.flow.keywords(pid);
+    return { project: await projectView(S, pid) };
+  });
+  /**
+   * 粘贴抖音链接直接开做（P1-5）：新建一条作品并选中这条链接（停在确认页 ready），
+   * 不排找爆款、不扣费（看原视频等确认后点「就按这个做」才开始）。
+   */
+  app.post('/api/works/from-link', async (req) => {
+    const a = need(req);
+    const { id, url, shareUrl } = await parseDouyinLink(S, req.body?.url);
+    const pid = createWork(a, '');
+    const item = { platform: 'douyin', id, url, ...(shareUrl ? { shareUrl } : {}), type: 'video', title: '手动添加的对标', stats: {}, manual: true };
+    const bid = newId('bm');
+    db.tx(() => {
+      db.run('INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)', bid, pid, a.id, 'douyin', id, item, 0, '你手动添加的对标', 'selected', now());
+      S.updateProject(pid, { selected_benchmark_id: bid, stage: 'benchmarks', state: 'ready' });
+    });
     return { project: await projectView(S, pid) };
   });
   /** 换一批 */
@@ -509,7 +548,18 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     // 只从确认页开始：其它状态（已开始 / 已完成 / 旧标签页）直接返回当前作品，不改状态、不排任务
     if (p.state !== 'ready') return { project: await projectView(S, p.id) };
     if (!p.selected_benchmark_id) throw bad('先选一条要做的视频');
+    // P1-6：客户自选视频类型（可选）——先校验，不认识的直接 400，不改任何东西
+    const videoType = req.body?.videoType !== undefined ? normalizeVideoType(req.body.videoType) : undefined;
+    // P0-1：开工前做一次服务配置预检（只查配置，不发外部请求；mock 模式永远通过）——
+    // 免得进了制作页、看到「正在看原视频」才因为缺配置炸掉
+    const issues = S.providerIssues?.() || [];
+    if (issues.length) {
+      const detail = issues.map((x) => (typeof x === 'string' ? x : x.message)).join('；');
+      app.log?.warn?.(`作品 ${p.id} 开工前配置预检没通过：${detail}`); // 具体缺哪个环境变量只进服务端日志（给管理员），客户只看到大白话
+      throw new AppError(ERR.PROVIDER_CONFIG, `开工前检查没通过：${detail}`);
+    }
     if (req.body?.brief !== undefined) S.applyBrief(p.id, String(req.body.brief), { clearMissing: true });
+    if (videoType !== undefined) S.patchSettings(p.id, { videoType });
     if (cfg.lookbook?.enabled && S.flow.active(p.id, 'lookbook')) throw bad('形象预览还在出，好了就能开始');
     // D-a：开工前先查「看原视频」这笔（不够就 402，不改状态、不排任务）
     billing.beforeSpend(p.account_id, 0.3, '看原视频', { projectId: p.id });
@@ -517,6 +567,13 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     if (!p.storyboard && !S.flow.active(p.id, 'analyze_benchmark')) S.flow.analyze(p.id, p.selected_benchmark_id);
     S.updateProject(p.id, { state: 'making', started_at: p.started_at || now() });
     return { job: customerJob(S.flow.make(p.id)), project: await projectView(S, p.id) };
+  });
+  /** 视频类型自选（P1-6）：不限制项目状态；只影响「看原视频」时的加速提示，不改变最终事实判断 */
+  app.put('/api/projects/:id/video-type', async (req) => {
+    const p = own(req);
+    const videoType = normalizeVideoType(req.body?.videoType);
+    S.patchSettings(p.id, { videoType });
+    return { ok: true, videoType };
   });
   app.post('/api/projects/:id/pause', async (req) => { const p = own(req); assertNotFinalizing(p); S.flow.pause(p.id); return { project: await projectView(S, p.id) }; });
   app.post('/api/projects/:id/resume', async (req) => {

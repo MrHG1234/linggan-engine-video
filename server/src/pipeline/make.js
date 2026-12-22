@@ -4,8 +4,29 @@
 import { ERR } from '@lj/shared';
 import { NonRetryableError } from '../queue/index.js';
 import { latestScript, ensureNoNarrationScript, narrationOf } from './script.js';
+import { musicPlan } from './compose.js';
 
 const terminal = (st) => ['succeeded', 'failed', 'cancelled'].includes(st);
+
+/**
+ * 每段都好了之后要不要自动合成成片（P0-3）：
+ * - 默认自动合成（与手动「合成成片」一致：置 finalizing + 排 finalize 任务）；
+ * - 背景音乐要客户选（musicPlan.kind === 'ask'，见 compose.musicPlan / pickBgm）→ 不自动合成，留给页面提示选音乐后再点按钮；
+ * - 已有进行中的 finalize / compose → 不重复排；
+ * - trustMode 仍兼容（旧后台开关）；S.cfg.autoFinalize === false 仅供端到端测试关掉自动合成。
+ * @returns {{ run: boolean, reason: 'not-ready'|'active'|'state'|'music-ask'|'disabled'|'trust'|'ready' }}
+ */
+export function shouldAutoFinalize(S, p, { segments = [], activeFinalize = false } = {}) {
+  const segs = Array.isArray(segments) ? segments : [];
+  const allReady = segs.length > 0 && segs.every((x) => x?.status === 'preview_ready');
+  if (!allReady) return { run: false, reason: 'not-ready' };
+  if (activeFinalize) return { run: false, reason: 'active' };
+  if (p?.state && !['making', 'finalizing'].includes(p.state)) return { run: false, reason: 'state' };
+  if (musicPlan(p)?.kind === 'ask') return { run: false, reason: 'music-ask' };
+  const trust = !!(S?.cfg?.trustMode || p?.settings?.trustMode);
+  if (!trust && S?.cfg?.autoFinalize === false) return { run: false, reason: 'disabled' };
+  return { run: true, reason: trust ? 'trust' : 'ready' };
+}
 
 export function makeHandler(S) {
   return {
@@ -93,10 +114,31 @@ export function makeHandler(S) {
       ctx.progress(0.4, '正在一段一段做');
       const r = child('render', {}, `render`);
       if (!terminal(r.status)) wait(5000, '一段段做');
-      // 信任模式（后台开关，界面不上）：每段都好了直接合成成片
-      if (S.cfg.trustMode || S.project(pid).settings.trustMode) S.flow.finalize(pid, {});
-      ctx.progress(1, '每段都好了');
-      return { ok: true };
+      // 每段都好了 → 默认自动合成成片（P0-3；评审要求「所有段出完了之后自动合成」）。
+      // 例外：背景音乐要客户选（musicPlan.kind === 'ask'）时留给页面提示选音乐后再点「合成成片」；
+      // 已有进行中的 finalize / compose 不重复排；trustMode 兼容。
+      const cur = S.project(pid);
+      const segs = S.db.all('SELECT status FROM segments WHERE project_id=?', pid);
+      const activeFin = !!(S.flow.active(pid, 'finalize') || S.flow.active(pid, 'compose'));
+      const auto = shouldAutoFinalize(S, cur, { segments: segs, activeFinalize: activeFin });
+      if (auto.run) {
+        // 与手动「合成成片」一致：项目置 finalizing 并排 finalize 任务
+        S.updateProject(pid, { state: 'finalizing' });
+        try {
+          S.flow.finalize(pid, {});
+          ctx.progress(1, '每段都好了，正在合成成片');
+        } catch (e) {
+          // 自动排合成失败不能把已经做好的段搞成「没做下去」：页面仍可手动点「合成成片」
+          ctx.warn?.(`自动合成没排上，可以在制作页点「合成成片」：${e.message}`);
+          if (S.project(pid).state === 'finalizing') S.updateProject(pid, { state: 'making' });
+          ctx.progress(1, '每段都好了');
+        }
+      } else if (auto.reason === 'music-ask') {
+        ctx.progress(1, '每段都好了，等你选一下音乐再合成');
+      } else {
+        ctx.progress(1, '每段都好了');
+      }
+      return { ok: true, autoFinalize: auto.run };
     },
   };
 }

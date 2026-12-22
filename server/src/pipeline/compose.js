@@ -139,6 +139,15 @@ export function pickBgm({ opts = {}, src = {}, hasSpeech = true, modelAudio = fa
   return { kind: 'ask', reason: src?.bgmFallback || '原片音乐没分离出来', canAccept: !!(src?.bgmCheckKey && src.bgmCheckKey !== src.storageKey) };
 }
 
+/**
+ * 这条作品合成时会用什么音乐（手动 /finalize、自动合成、projectView 共用同一套判定，别写两套）。
+ * 没看完原片（没有 storyboard.source）时返回 null。
+ */
+export function musicPlan(p, opts = {}) {
+  if (!p?.storyboard?.source) return null;
+  return pickBgm({ opts: { bgm: p.settings?.bgm || { mode: 'original' }, ...opts }, src: p.storyboard.source, hasSpeech: narrationOf(p.storyboard).present, modelAudio: !!p.storyboard?.timeline?.custom && p.settings?.speechMode !== 'tts' });
+}
+
 /** 「原片音乐用不了」的原因 → 给客户看的一句话 */
 export function bgmAskText(plan) {
   const why = {

@@ -56,6 +56,82 @@ export function validVoiceId(S, accountId, id) {
   return vid;
 }
 
+/**
+ * 开工前的配置预检（2026-12-22 评审 P0-1）：只查「配置齐不齐」，绝不发任何外部请求。
+ * mock 模式永远通过；真实模式返回缺失项 [{ key, message }]（message 给管理员看，指明缺哪个环境变量）。
+ * 客户看不到这里的具体原因：抛 AppError(ERR.PROVIDER_CONFIG) 后由 customerError 换成大白话。
+ */
+export function providerIssues(cfg = {}, providers = {}) {
+  if ((cfg.providerMode || 'mock') === 'mock') return [];
+  const out = new Map();
+  const need = (v, name, why) => {
+    if (v || out.has(name)) return;
+    out.set(name, { key: name, message: `缺少环境变量 ${name}（${why}）` });
+  };
+  const bad = (name, message) => { if (!out.has(name)) out.set(name, { key: name, message }); };
+
+  // 文案 / 看原视频（LLM 与视觉）
+  if (cfg.llm?.provider === 'qwen') need(cfg.llm?.apiKey, 'DASHSCOPE_API_KEY', '写文案、看原视频');
+  if (cfg.vision?.provider === 'qwen-vl') need(cfg.llm?.apiKey, 'DASHSCOPE_API_KEY', '看原视频');
+  if (cfg.vision?.provider === 'doubao-vision') need(cfg.ark?.apiKey, 'ARK_API_KEY', '看原视频');
+
+  // 视频生成引擎
+  const videoList = Array.isArray(cfg.video?.providers) ? cfg.video.providers : [];
+  if (!videoList.length) bad('VIDEO_PROVIDERS', '没有可用的视频生成服务（VIDEO_PROVIDERS 为空）');
+  const engines = new Set([...videoList, ...(cfg.video?.klingEnabled ? ['kling'] : [])]);
+  for (const name of engines) {
+    if (name === 'seedance') need(cfg.ark?.apiKey, 'ARK_API_KEY', '生成视频画面');
+    if (name === 'happywan') {
+      need(cfg.video?.happywan?.apiKey, 'DASHSCOPE_API_KEY', '生成视频画面');
+      const base = String(cfg.video?.happywan?.baseUrl || '');
+      if (!base) bad('DASHSCOPE_HAPPYWAN_BASE_URL', '缺少环境变量 DASHSCOPE_HAPPYWAN_BASE_URL（视频生成需要业务空间专属域名）');
+      // HappyWan 必须走业务空间专属域名，公共 dashscope 域名不支持（见 providers/video/happywan.js）
+      else if (/^https?:\/\/dashscope\.aliyuncs\.com(\/|$)/i.test(base)) bad('DASHSCOPE_HAPPYWAN_BASE_URL', 'DASHSCOPE_HAPPYWAN_BASE_URL 不能用公共 dashscope 域名，请填业务空间专属域名（形如 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com）');
+    }
+    if (name === 'kling') {
+      need(cfg.video?.kling?.accessKey, 'KLING_ACCESS_KEY', '生成视频画面');
+      need(cfg.video?.kling?.secretKey, 'KLING_SECRET_KEY', '生成视频画面');
+    }
+  }
+
+  // 外部模型要能访问素材：真实模式必须用公网可访问的存储（TOS）
+  if (!providers?.storage?.publicForModels) bad('STORAGE_PROVIDER', '真实生成需要公网可访问的素材地址：请配置 STORAGE_PROVIDER=tos');
+  if (cfg.storage?.provider === 'tos') {
+    need(cfg.volc?.ak, 'VOLC_ACCESS_KEY_ID', '对象存储');
+    need(cfg.volc?.sk, 'VOLC_SECRET_ACCESS_KEY', '对象存储');
+    need(cfg.storage?.bucket, 'TOS_BUCKET', '对象存储');
+  }
+
+  // 识别原视频口播（ASR）
+  if (cfg.asr?.provider === 'paraformer') need(cfg.llm?.apiKey, 'DASHSCOPE_API_KEY', '识别原视频口播');
+  if (cfg.asr?.provider === 'volc') {
+    need(cfg.asr?.volcAppId, 'VOLC_SPEECH_APPID', '识别原视频口播');
+    need(cfg.asr?.volcToken, 'VOLC_SPEECH_TOKEN', '识别原视频口播');
+  }
+
+  // 配音（TTS）与照参考声音念稿子（Seed-Audio）
+  if (cfg.tts?.provider === 'volc') {
+    need(cfg.asr?.volcAppId, 'VOLC_SPEECH_APPID', '配音');
+    need(cfg.asr?.volcToken, 'VOLC_SPEECH_TOKEN', '配音');
+  }
+  if (cfg.tts?.provider === 'aliyun') need(cfg.llm?.apiKey, 'DASHSCOPE_API_KEY', '配音');
+  if (cfg.tts?.provider && cfg.tts.provider !== 'mock') need(cfg.ark?.apiKey, 'ARK_API_KEY', '照参考声音配音');
+
+  // 对口型
+  if (cfg.lipsync?.provider === 'volc-mediakit') need(cfg.mediakit?.apiKey, 'MEDIAKIT_API_KEY', '对口型');
+
+  // 图像（形象预览 / 造型方案）
+  if (cfg.image?.provider === 'seedream') need(cfg.ark?.apiKey, 'ARK_API_KEY', '生成形象预览');
+
+  // 人像认证（火山私域人像库）
+  if (cfg.portrait?.provider === 'volc' && cfg.portrait?.libraryEnabled) {
+    need(cfg.volc?.ak, 'VOLC_ACCESS_KEY_ID', '人像认证');
+    need(cfg.volc?.sk, 'VOLC_SECRET_ACCESS_KEY', '人像认证');
+  }
+
+  return [...out.values()];
+}
+
 export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
   const bus = new EventEmitter();
   bus.setMaxListeners(0);
@@ -245,9 +321,9 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
 
     // —— 成本 ——
     /** 记成本并按规则扣积分；label 是客户在积分明细里看到的说明（不含实现细节） */
-    recordCost(ctx, cost, { kind, note, label } = {}) {
+    recordCost(ctx, cost, { kind, note, label, reservation } = {}) {
       if (!cost) return null;
-      const r = billing.record({ accountId: ctx?.job?.account_id, projectId: ctx?.job?.project_id, jobId: ctx?.job?.id, provider: cost.provider, model: cost.model, kind, usage: cost.usage || null, costYuan: cost.yuan || 0, note, label });
+      const r = billing.record({ accountId: ctx?.job?.account_id, projectId: ctx?.job?.project_id, jobId: ctx?.job?.id, provider: cost.provider, model: cost.model, kind, usage: cost.usage || null, costYuan: cost.yuan || 0, note, label, reservation });
       if (r.credits > 0 && ctx?.job?.account_id) S.emit(ctx.job.account_id, { type: 'credits', projectId: ctx.job.project_id, delta: -r.credits });
       return r;
     },
@@ -263,13 +339,19 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
     // —— 模型调用（统一记成本、统一 meta 传给 mock）——
     async llm(ctx, promptId, params, { model, json = true, meta = {}, images = [], vision = false, temperature, label } = {}) {
       const p = PROMPTS[promptId];
-      if (ctx?.job?.account_id) billing.beforeSpend(ctx.job.account_id, 0.001, p?.customerLabel || ''); // 逐笔：余额至少够这一笔
-      const built = p ? p.build(params) : params;
-      const prov = vision ? providers.vision : providers.llm;
-      const m = model || (vision ? providers.visionModel : cfg.llm.models.analysis);
-      const r = await prov.chat({ task: promptId, system: built.system, user: params.__user || built.user || '', images, json, model: m, meta: { ...params, ...meta }, temperature });
-      S.recordCost(ctx, r.cost, { kind: vision ? 'vision' : 'text', note: p?.title || promptId, label: label || p?.customerLabel });
-      return json ? r.data : r.text;
+      // 2026-12-22：并发调用改为「预检 + 在途预留」，结束（成功记成本或失败）一律释放，避免同时通过预检后一起扣穿余额/单条上限
+      let res = null;
+      try {
+        if (ctx?.job?.account_id) res = billing.reserve(ctx.job.account_id, 0.001, p?.customerLabel || '', { projectId: ctx.job.project_id || null });
+        const built = p ? p.build(params) : params;
+        const prov = vision ? providers.vision : providers.llm;
+        const m = model || (vision ? providers.visionModel : cfg.llm.models.analysis);
+        const r = await prov.chat({ task: promptId, system: built.system, user: params.__user || built.user || '', images, json, model: m, meta: { ...params, ...meta }, temperature });
+        S.recordCost(ctx, r.cost, { kind: vision ? 'vision' : 'text', note: p?.title || promptId, label: label || p?.customerLabel, reservation: res });
+        return json ? r.data : r.text;
+      } finally {
+        res?.release?.(); // 幂等：record 已消耗或调用抛错/recordCost 报错都在这里释放，不留泄漏
+      }
     },
 
     // —— 存储 ——
@@ -277,6 +359,8 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
     redfox: providers.redfox?.enabled ? providers.redfox : null,
     /** 抖音找对标 / 下载是否走红狐（服务端直连，不用客户端扫码） */
     useRedfox(platform = 'douyin') { return !!(providers.redfox?.enabled && (platform || 'douyin') === 'douyin'); },
+    /** 开工前的配置预检（只查配置，不发外部请求；mock 模式永远通过） */
+    providerIssues() { return providerIssues(cfg, providers); },
     // 预签名 URL 稳定化（2026-12-16）：TOS 每次签名都带新的 X-Tos-Date / Signature，
     // 前端轮询 projectView 时 <video src> 每秒都变 → 浏览器重载媒体（播 3 秒自动从头、拖不动）。
     // 同一 (key, expires) 在到期前复用同一个 URL，前端轮询不再重置播放器。

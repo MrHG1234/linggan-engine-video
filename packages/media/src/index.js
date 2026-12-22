@@ -1,7 +1,7 @@
 // ffmpeg 封装（客户端与服务端共用）。所有函数只依赖 ffmpeg/ffprobe 可执行文件。
 // 路径优先级：显式 setBinaries() > 环境变量 FFMPEG_PATH/FFPROBE_PATH > ffmpeg-static/ffprobe-static。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, statSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { platform } from 'node:os';
@@ -102,6 +102,43 @@ export async function extractFrame(file, t, out, { width = 720 } = {}) {
     } catch (_) {}
   }
   throw new MediaError(`抽帧失败 t=${t}`);
+}
+
+/**
+ * 按固定间隔批量抽帧（2026-12-21 提速）：一次 ffmpeg 解码出全部帧，替代「一帧起一个进程」。
+ * 「看原视频」里的逐帧看图原来每帧要起 2 个 ffmpeg（抽帧 + 缩放），一条 60 秒的片子就是 240 个进程，
+ * 重头戏全耗在进程启动上。这里用一次解码 + split 同时产出多套尺寸，进程数从 2N 降到 1。
+ * 返回按时间升序的 [{ t, [variant.name]: 文件路径 }]，t 与「从 start 起每 step 秒一帧」严格对齐。
+ * @param {{start?:number, step?:number, variants?:{name:string,width:number,height?:number}[]}} opts
+ *   variants 里不给 height 就按宽度等比（高度取偶数）；给了就强制这个高度（OCR 要 28 的整数倍）。
+ */
+export async function extractFrameStrip(file, outDir, { start = 0, step = 0.5, variants = [{ name: 'f', width: 540 }] } = {}) {
+  if (!(step > 0)) throw new MediaError('抽帧间隔必须大于 0');
+  if (!variants.length) throw new MediaError('至少要一档尺寸');
+  mkdirSync(outDir, { recursive: true });
+  const fps = `fps=${(1 / step).toFixed(6)}`;
+  const names = variants.map((v, i) => `v${i}`);
+  const chains = [`[0:v]${fps},split=${variants.length}${names.map((n) => `[${n}in]`).join('')}`];
+  for (const [i, v] of variants.entries()) {
+    const scale = v.height ? `scale=${v.width}:${v.height}` : `scale='min(${v.width},iw)':-2`;
+    chains.push(`[${names[i]}in]${scale},format=yuvj420p[${names[i]}out]`);
+  }
+  const args = ['-ss', String(Math.max(0, start).toFixed(3)), '-i', file, '-an', '-sn', '-filter_complex', chains.join(';')];
+  for (const [i, v] of variants.entries()) {
+    args.push('-map', `[${names[i]}out]`, '-q:v', '2', '-strict', 'unofficial', join(outDir, `${v.name}_%05d.jpg`));
+  }
+  await ffmpeg(args, { timeoutMs: 10 * 60e3 });
+  const lists = variants.map((v) => {
+    const re = new RegExp(`^${v.name}_(\\d{5})\\.jpg$`);
+    return readdirSync(outDir).map((f) => ({ f, m: re.exec(f) })).filter((x) => x.m).sort((a, b) => Number(a.m[1]) - Number(b.m[1])).map((x) => x.f);
+  });
+  const n = Math.min(...lists.map((l) => l.length));
+  if (!n) throw new MediaError(`批量抽帧失败：一帧都没出来（${file}）`);
+  return Array.from({ length: n }, (_, i) => {
+    const row = { t: r3(start + i * step) };
+    for (const [k, v] of variants.entries()) row[v.name] = join(outDir, lists[k][i]);
+    return row;
+  });
 }
 
 /**
@@ -240,16 +277,23 @@ export async function morphJoin(clips, out, { k = 3, fps = 24, tmpDir, hard = []
   return { out, bridged };
 }
 
-/** 每个镜头抽首/中/尾三帧 */
-export async function extractKeyframes(file, shots, outDir, { width = 720 } = {}) {
+/** 每个镜头抽首/中/尾三帧。2026-12-22 A5：多个镜头限并发抽（原来一个镜头接一个镜头串行等 ffmpeg），返回顺序仍与 shots 一致 */
+export async function extractKeyframes(file, shots, outDir, { width = 720, concurrency = 3 } = {}) {
   mkdirSync(outDir, { recursive: true });
-  const res = [];
-  for (const s of shots) {
-    const pts = { first: s.start + Math.min(0.05, s.duration / 4), mid: s.start + s.duration / 2, last: Math.max(s.start, s.end - 0.08) };
-    const files = {};
-    for (const [k, t] of Object.entries(pts)) files[k] = await extractFrame(file, t, join(outDir, `shot${String(s.index).padStart(2, '0')}_${k}.jpg`), { width });
-    res.push(files);
-  }
+  const res = new Array(shots.length);
+  let next = 0;
+  const limit = Math.max(1, Math.min(Number(concurrency) || 3, shots.length || 1));
+  const worker = async () => {
+    while (next < shots.length) {
+      const k = next++;
+      const s = shots[k];
+      const pts = { first: s.start + Math.min(0.05, s.duration / 4), mid: s.start + s.duration / 2, last: Math.max(s.start, s.end - 0.08) };
+      const files = {};
+      for (const [name, t] of Object.entries(pts)) files[name] = await extractFrame(file, t, join(outDir, `shot${String(s.index).padStart(2, '0')}_${name}.jpg`), { width });
+      res[k] = files;
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
   return res;
 }
 
@@ -821,15 +865,130 @@ export async function recolorVideo(file, out, { hue = 40, saturation = 1.1, labe
   return out;
 }
 
-/** 图片转 dataURL */
-export async function toDataUrl(file, { maxEdge = 1280 } = {}) {
-  const { readFileSync } = await import('node:fs');
-  let src = file;
-  if (maxEdge) {
-    const tmp = file + `.${maxEdge}.jpg`;
-    try { await ffmpeg(['-i', file, '-vf', `scale='if(gt(iw,ih),min(${maxEdge},iw),-2)':'if(gt(iw,ih),-2,min(${maxEdge},ih))'`, '-q:v', '3', '-frames:v', '1', tmp], { timeoutMs: 60e3 }); src = tmp; } catch (_) {}
+/**
+ * 从图片文件头读宽高（纯 JS，不启动 ffmpeg）：支持 JPEG / PNG，读不出来返回 null。
+ * 2026-12-22 提速：toDataUrl 原来不管图片多小都起一次 ffmpeg 缩放 —— 「看原视频」逐帧看图时
+ * 一条 60 秒的视频就是 240 个多余的 ffmpeg 进程。图片本身已经不大于 maxEdge 时直接跳过缩放。
+ */
+export function imageSize(buf) {
+  if (!buf || buf.length < 24) return null;
+  // PNG：8 字节签名 + IHDR（宽高在 16..24，大端）
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16), height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
   }
-  const ext = src.split('.').pop().toLowerCase();
-  const mt = { png: 'image/png', webp: 'image/webp' }[ext] || 'image/jpeg';
-  return `data:${mt};base64,${readFileSync(src).toString('base64')}`;
+  // JPEG：0xFFD8 起始，逐段找 SOF0..SOF15（排除 DHT/JPG/DAC），段内 5..9 字节是高、宽（大端）
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const m = buf[i + 1];
+      if (m === 0xff) { i++; continue; }
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+      if (m === 0xd9 || m === 0xda) break;
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2) break;
+      if ((m >= 0xc0 && m <= 0xcf) && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        const height = buf.readUInt16BE(i + 5), width = buf.readUInt16BE(i + 7);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+/** JPEG 里有没有 APP1（EXIF/XMP）段：带 EXIF 方向的手机照片要交给 ffmpeg 自动旋转，不能直接透传原图 */
+export function jpegHasExif(buf) {
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  let i = 2;
+  while (i + 4 <= buf.length && buf[i] === 0xff) {
+    const m = buf[i + 1];
+    if (m === 0xda || m === 0xd9) return false; // 到图像数据 / 结尾还没见到
+    if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2) return false;
+    if (m === 0xe1) return true;
+    i += 2 + len;
+  }
+  return false;
+}
+
+// —— toDataUrl 有界缓存（2026-12-22 A2）——
+// 同一张图会被「看原视频 / 逐镜头看图 / 换人物 / 产品定位」等多步反复转 dataURL，每次都读文件甚至起 ffmpeg。
+// 这里按 (真实路径, mtimeMs, size, maxEdge) 做 LRU：文件被覆盖（mtime/size 变）自然换成新 key 失效；
+// 并发相同调用共用同一个 in-flight Promise（只编码一次）；失败不缓存；条数和总字节都设上限防内存涨。
+export const DATA_URL_CACHE_MAX = 400;
+const DATA_URL_CACHE_BYTES_MAX = 64 * 1024 * 1024;
+const dataUrlCache = new Map(); // key → { url, bytes }（Map 的插入顺序当 LRU 队列，命中挪到队尾）
+const dataUrlInflight = new Map(); // key → Promise（并发去重）
+let dataUrlCacheBytes = 0;
+
+function dataUrlKeyOf(file, maxEdge) {
+  let real = String(file);
+  try { real = realpathSync(file); } catch (_) { real = resolve(String(file)); }
+  const st = statSync(file); // 文件不存在 / 读不到 stat 时抛错，调用方走不缓存的原逻辑
+  return `${real}|${st.mtimeMs}|${st.size}|${maxEdge ?? ''}`;
+}
+function dataUrlCacheGet(key) {
+  const hit = dataUrlCache.get(key);
+  if (hit === undefined) return undefined;
+  dataUrlCache.delete(key); dataUrlCache.set(key, hit);
+  return hit.url;
+}
+function dataUrlCacheSet(key, url) {
+  const bytes = url.length * 2; // JS 字符串按 UTF-16 粗算
+  if (bytes > DATA_URL_CACHE_BYTES_MAX) return; // 单条过大不缓存
+  const old = dataUrlCache.get(key);
+  if (old) { dataUrlCache.delete(key); dataUrlCacheBytes -= old.bytes; }
+  dataUrlCache.set(key, { url, bytes }); dataUrlCacheBytes += bytes;
+  while (dataUrlCache.size > DATA_URL_CACHE_MAX || dataUrlCacheBytes > DATA_URL_CACHE_BYTES_MAX) {
+    const first = dataUrlCache.entries().next().value;
+    if (!first) break;
+    dataUrlCache.delete(first[0]); dataUrlCacheBytes -= first[1].bytes;
+  }
+}
+/** 清空 toDataUrl 缓存（测试 / 内存紧张时用） */
+export function clearDataUrlCache() {
+  dataUrlCache.clear(); dataUrlInflight.clear(); dataUrlCacheBytes = 0;
+}
+/** 当前缓存状态（条数 / 粗算字节数 / 进行中的编码数），测试与排查用 */
+export function dataUrlCacheInfo() {
+  return { size: dataUrlCache.size, bytes: dataUrlCacheBytes, inflight: dataUrlInflight.size, max: DATA_URL_CACHE_MAX, maxBytes: DATA_URL_CACHE_BYTES_MAX };
+}
+
+/** 图片转 dataURL（已经不超过 maxEdge 的 JPEG/PNG 不再起 ffmpeg，直接读原图；带 EXIF 的 JPEG 仍交给 ffmpeg） */
+export async function toDataUrl(file, { maxEdge = 1280 } = {}) {
+  let key = null;
+  try { key = dataUrlKeyOf(file, maxEdge); } catch (_) { key = null; }
+  if (key) {
+    const hit = dataUrlCacheGet(key);
+    if (hit !== undefined) return hit;
+    const fly = dataUrlInflight.get(key);
+    if (fly) return fly;
+  }
+  const job = (async () => {
+    const { readFileSync } = await import('node:fs');
+    const mimeOf = (p) => ({ png: 'image/png', webp: 'image/webp' })[p.split('.').pop().toLowerCase()] || 'image/jpeg';
+    if (maxEdge) {
+      try {
+        const raw = readFileSync(file);
+        const sz = imageSize(raw);
+        // 已经够小：直接用原图，省掉一次 ffmpeg 进程（带 EXIF 的 JPEG 例外：里面可能有方向标记，交给 ffmpeg 转正）
+        const isJpeg = raw[0] === 0xff && raw[1] === 0xd8;
+        if (sz && sz.width <= maxEdge && sz.height <= maxEdge && !(isJpeg && jpegHasExif(raw))) return `data:${mimeOf(file)};base64,${raw.toString('base64')}`;
+      } catch (_) {}
+      const tmp = file + `.${maxEdge}.jpg`;
+      try { await ffmpeg(['-i', file, '-vf', `scale='if(gt(iw,ih),min(${maxEdge},iw),-2)':'if(gt(iw,ih),-2,min(${maxEdge},ih))'`, '-q:v', '3', '-frames:v', '1', tmp], { timeoutMs: 60e3 }); return `data:image/jpeg;base64,${readFileSync(tmp).toString('base64')}`; } catch (_) {}
+    }
+    return `data:${mimeOf(file)};base64,${readFileSync(file).toString('base64')}`;
+  })();
+  if (!key) return job;
+  let tracked;
+  tracked = job.then(
+    (url) => { if (dataUrlInflight.get(key) === tracked) { dataUrlInflight.delete(key); dataUrlCacheSet(key, url); } return url; },
+    (e) => { if (dataUrlInflight.get(key) === tracked) dataUrlInflight.delete(key); throw e; },
+  );
+  dataUrlInflight.set(key, tracked);
+  return tracked;
 }

@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Search, Pause, Play, ArrowRight } from 'lucide-react';
+import { Search, Pause, Play, ArrowRight, RotateCcw, AlertTriangle } from 'lucide-react';
 import { post } from '../lib/api.js';
 import { useApp } from '../lib/store.jsx';
 
@@ -16,11 +16,15 @@ export function capsOf(works) {
       if (w.state === 'finding') return true;
       if (w.status?.credits) return true;
       if (w.state === 'done') return now - (w.updatedAt || 0) < 10 * 60e3;
+      // 制作中途失败：state 仍是 making，单独兜一层，别漏掉
+      if (w.status?.key === 'failed') return true;
       return ['making', 'finalizing', 'ready', 'choosing'].includes(w.state) && w.status?.key !== 'done';
     })
     .map((w) => {
       if (w.state === 'finding') return { ...w, kind: 'find', st: '', title: '找爆款' };
       if (w.state === 'done') return { ...w, kind: 'done', st: '好了', title: w.name };
+      // 没做下去（在此之前会被当成「已暂停」）：单独一类，能不能重试看 status.retryable
+      if (w.status?.key === 'failed') return { ...w, kind: 'failed', st: '没做下去', title: w.name };
       if (w.status?.credits || w.status?.key === 'paused') return { ...w, kind: 'paused', st: '已暂停', title: w.name };
       if (w.status?.looks) return { ...w, kind: 'paused', st: '等你选', title: w.name };
       const seg = String(w.status?.text || '').match(/第\s*(\d+)\/(\d+)\s*段/);
@@ -75,13 +79,19 @@ export default function TaskCaps({ works = [], mode = 'all', current = null }) {
     try { await post(`/api/projects/${c.id}/${resume ? 'resume' : 'pause'}`); toast({ kind: 'success', title: resume ? '接着做' : '已暂停这一条' }); setOpenId(null); }
     catch (e) { toastError(e); }
   };
+  const retryOne = async (c) => {
+    try { await post(`/api/projects/${c.id}/resume`); toast({ kind: 'success', title: '正在重试' }); setOpenId(null); }
+    catch (e) { toastError(e); }
+  };
   return (
     <div className="caps">
       {caps.map((c) => (
         <button key={c.id} type="button" className={`cap ${c.kind} ${curId === c.id ? 'cur' : ''} ${openId === c.id ? 'open' : ''}`}
           onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setAnchor({ left: r.left, top: r.bottom + 8 }); setOpenId(openId === c.id ? null : c.id); }} title={c.title}>
           <span className="cv">
-            {c.kind === 'find' ? <Search size={14} style={{ color: 'var(--lav)' }} /> : c.cover ? <img src={c.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.replaceWith(Object.assign(document.createElement('span'), { className: 'cap-noimg' })); }} /> : <span className="spin" />}
+            {c.kind === 'find' ? <Search size={14} style={{ color: 'var(--lav)' }} />
+              : c.kind === 'failed' && !c.cover ? <AlertTriangle size={14} style={{ color: 'var(--gold)' }} />
+                : c.cover ? <img src={c.cover} alt="" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.replaceWith(Object.assign(document.createElement('span'), { className: 'cap-noimg' })); }} /> : <span className="spin" />}
           </span>
           <span className="ellipsis" style={{ maxWidth: 110 }}>{c.kind === 'find' ? '找爆款' : c.title}</span>
           {c.st && <span className="st">{c.st}</span>}
@@ -91,10 +101,11 @@ export default function TaskCaps({ works = [], mode = 'all', current = null }) {
       {rest > 0 && <span className="cap more"><span className="st">+{rest}</span></span>}
       {cur && anchor && createPortal(
         <div className="cap-pop" style={{ position: 'fixed', left: Math.min(anchor.left, window.innerWidth - 280), top: anchor.top }} ref={wrap}>
-          <div className="cap-pop-h"><b className="ellipsis grow">{cur.title}</b><span className={`st ${cur.kind === 'paused' ? 'gold' : cur.kind === 'done' ? 'ok' : 'run'}`}>{cur.st || cur.status?.text}</span></div>
+          <div className="cap-pop-h"><b className="ellipsis grow">{cur.title}</b><span className={`st ${cur.kind === 'paused' || cur.kind === 'failed' ? 'gold' : cur.kind === 'done' ? 'ok' : 'run'}`}>{cur.st || cur.status?.text}</span></div>
           <button type="button" className="cap-pop-i" onClick={() => go(cur.id)}><ArrowRight size={15} />回到这条的进度</button>
           {cur.kind === 'run' && cur.state === 'making' && <button type="button" className="cap-pop-i" onClick={() => togglePause(cur, false)}><Pause size={15} />暂停这一条</button>}
           {cur.kind === 'paused' && <button type="button" className="cap-pop-i" onClick={() => togglePause(cur, true)}><Play size={15} />继续做</button>}
+          {cur.kind === 'failed' && cur.status?.retryable !== false && <button type="button" className="cap-pop-i" onClick={() => retryOne(cur)}><RotateCcw size={15} />重试</button>}
         </div>, document.body)}
     </div>
   );

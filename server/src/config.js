@@ -92,6 +92,7 @@ export function loadConfig(overrides = {}) {
     // 导出剪映工程（D98）：跑 server/tools/jianying/make_draft.py 的 Python（装了 pyJianYingDraft；服务器上是 /opt/linggan/pyenv）
     jianying: { python: env('JIANYING_PYTHON', existsSync('/opt/linggan/pyenv/bin/python') ? '/opt/linggan/pyenv/bin/python' : 'python3') },
     trustMode: bool('TRUST_MODE', false),          // 信任模式（后台预留，界面不上）：每段都好了直接合成成片
+    autoFinalize: bool('AUTO_FINALIZE', true),      // 每段都好了自动合成成片（默认开；背景音乐要用户选时仍留给用户点按钮）
     retentionDays: int('WORK_RETENTION_DAYS', 15), // 作品在服务器保存天数
     remindBeforeDays: int('WORK_REMIND_BEFORE_DAYS', 3),
     llm: {
@@ -114,6 +115,12 @@ export function loadConfig(overrides = {}) {
       shotFrames: ['3', '2', '1'].includes(env('SHOT_VISION_FRAMES', 'auto')) ? env('SHOT_VISION_FRAMES', 'auto') : 'auto',
       // 全片风格锚抽几帧看（3~10）
       styleFrames: Math.max(3, Math.min(10, int('STYLE_ANCHOR_FRAMES', 6))),
+      // 逐镜头看图 / 逐帧标字的并发（2026-12-21 提速）：原来是串行，镜头多的片子线性变慢。
+      // 线上上游限流就把它调小（1 = 恢复旧的串行行为），不用改代码。
+      shotConcurrency: Math.max(1, Math.min(6, int('SHOT_VISION_CONCURRENCY', 3))),
+      // 「看原视频」里逐帧标字的并发（2026-12-21 提速）：视觉分批 / OCR 逐帧都在这里压峰值。
+      // 原来是视觉串行、OCR 4 并发；现在默认视觉 3 批、OCR 6 帧同时跑。上游限流就往小调。
+      overlayConcurrency: Math.max(1, Math.min(8, int('OVERLAY_CONCURRENCY', 3))),
       // 变装视频「看穿搭」（2026-12-17）：off 关掉整步；最多送几帧；AI 把握低于多少就当不是变装
       looks: env('LOOKS_DETECT', 'on') !== 'off',
       looksMaxFrames: Math.max(6, Math.min(48, int('LOOKS_MAX_FRAMES', 32))),
@@ -218,7 +225,14 @@ export function loadConfig(overrides = {}) {
     qc: { passScore: float('QC_PASS_SCORE', 0.75), maxRerender: int('QC_MAX_RERENDER', 0) }, // 12-14 老板拍板：默认不自动重做（每段只生成 1 版直接给客户看，要不要再抽一次由客户点「重做这段」）；设 ≥1 才会检查不达标时自动再做
     // 分段：每段 ≤12 秒（如 0–5 秒、5–12 秒…），逐段返回给客户检查；不满意的段单独重做
     // 每段 3~5 秒（补充说明 2）：上限 5 秒；下限 4 秒（视频编辑引擎要求 ≥4 秒）
-    segment: { maxSec: float('SEGMENT_MAX_SEC', 5), minSec: float('SEGMENT_MIN_SEC', 4) },
+    segment: { maxSec: float('SEGMENT_MAX_SEC', 5), minSec: float('SEGMENT_MIN_SEC', 4), cutConcurrency: Math.max(1, Math.min(4, int('SEGMENT_CUT_CONCURRENCY', 3))) }, // 2026-12-22：按内容切段原来逐段串行，改成限并发
+    // 「看原视频」的等待上限（2026-12-21 提速）：原来两处都是硬写 20 分钟，线上慢大多卡在这。
+    //   waitSavedSec：等确认页/后台预取把原视频存好的最长时间，等不到就当场自己下（默认 90 秒）
+    //   clientPrepSec：走电脑客户端下载+预处理的最长时间；客户端不在线会直接报错，不再干等（默认 10 分钟）
+    analyze: {
+      waitSavedSec: Math.max(0, Math.min(600, int('ANALYZE_WAIT_SAVED_SEC', 90))),
+      clientPrepSec: Math.max(60, Math.min(1800, int('ANALYZE_CLIENT_PREP_SEC', 600))),
+    },
     // D-c：隐式 AI 元数据照写；画面角标永远不叠（visibleLabel 保留常量只为兼容读配置的地方）
     aigc: { producer: env('AIGC_PRODUCER_ID', 'lingjing-video'), visibleLabel: false },
     ...overrides,

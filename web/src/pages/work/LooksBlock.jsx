@@ -13,10 +13,10 @@ const PLAIN = '__plain';
 const NEW = '__new';
 const valOf = (b, suggest) => (b?.kind === 'plain' ? PLAIN : b?.kind === 'product' ? b.productId : suggest === 'plain' ? PLAIN : suggest || '');
 
-export default function LooksBlock({ p, reload, bridge, finalizing }) {
+export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen = null }) {
   const { toast, toastError } = useApp();
   const L = p.looks;
-  const [open, setOpen] = useState(() => !L?.locked);
+  const [open, setOpen] = useState(() => (defaultOpen == null ? !L?.locked : defaultOpen));
   const [draft, setDraft] = useState({});
   const [prods, setProds] = useState([]);
   const [ask, setAsk] = useState(null);

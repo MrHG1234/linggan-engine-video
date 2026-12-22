@@ -6,12 +6,6 @@ import { id as newId, now, j } from '../db/index.js';
 import { assertNotFinalizingIn } from './works.js';
 
 /** M2：合成选项只认 subtitles（布尔）与 bgm（mode 限枚举）；label / aiLabel 等一律丢 */
-/** 这条作品合成时会用什么音乐（和 compose 同一套规则；没看完原片时返回 null） */
-function musicPlan(p, opts = {}) {
-  if (!p?.storyboard?.source) return null;
-  return pickBgm({ opts: { bgm: p.settings?.bgm || { mode: 'original' }, ...opts }, src: p.storyboard.source, hasSpeech: narrationOf(p.storyboard).present, modelAudio: !!p.storyboard?.timeline?.custom && p.settings?.speechMode !== 'tts' });
-}
-
 function pickComposeOptions(raw = {}) {
   const out = {};
   if (raw?.subtitles !== undefined) out.subtitles = !!raw.subtitles;
@@ -27,7 +21,8 @@ import { publicJob, publicInteraction, customerJob } from '../services.js';
 import { configSummary } from '../config.js';
 import { AppError, ERR, GOALS, GOAL_KEYS, INDUSTRIES, PLATFORMS, goalOf, outfitHint, splitScript, estimateSec, planTimeline, TIMING } from '@lj/shared';
 import { latestScript, narrationOf } from '../pipeline/script.js';
-import { pickBgm, bgmAskText } from '../pipeline/compose.js';
+import { bgmAskText, musicPlan } from '../pipeline/compose.js';
+import { parseDouyinLink, resolveDouyinShortLink } from '../pipeline/benchmark-link.js';
 import { segRow, candRows, setSeg, segVoiceHash } from '../pipeline/render.js';
 import { scrub, customerError } from '../customer-text.js';
 import { registerWorkRoutes, segmentStatus, workStatus, failedOf } from './works.js';
@@ -46,21 +41,7 @@ export const PORTRAIT_CONSENT_TEXT = '肖像使用授权书：本人同意将本
 
 function parseCookies(h = '') { return Object.fromEntries(String(h).split(';').map((s) => s.trim().split('=')).filter((x) => x[0]).map(([k, ...v]) => [k, decodeURIComponent(v.join('='))])); }
 const bad = (msg) => new AppError(ERR.BAD_INPUT, msg);
-/** v.douyin.com 短链接 → 跟一次跳转拿到作品 ID（拿不到返回 undefined，由调用方报错） */
-export async function resolveDouyinShortLink(url, fetchImpl = fetch) {
-  try {
-    let cur = url;
-    for (let i = 0; i < 4; i++) {
-      const r = await fetchImpl(cur, { method: 'GET', redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' }, signal: AbortSignal.timeout(8000) });
-      const loc = r.headers?.get?.('location') || '';
-      const id = String(loc || r.url || '').match(/(?:video\/|note\/|modal_id=)(\d{15,20})/)?.[1];
-      if (id) return id;
-      if (!loc) return undefined;
-      cur = new URL(loc, cur).toString();
-    }
-  } catch (_) {}
-  return undefined;
-}
+export { resolveDouyinShortLink };
 const notFound = (msg = '不存在') => Object.assign(new AppError('NOT_FOUND', msg), { statusCode: 404 });
 
 export function registerRoutes(app) {
@@ -82,7 +63,11 @@ export function registerRoutes(app) {
   const setCookie = (reply, token, remember = true) => reply.header('set-cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${remember ? `; Max-Age=${30 * 86400}` : ''}${cfg.publicUrl.startsWith('https') ? '; Secure' : ''}`);
 
   const benchmarkInfo = () => ({ benchmarkProvider: S.useRedfox?.('douyin') ? 'redfox' : 'client', douyinLoginRequired: !S.useRedfox?.('douyin') });
-  app.get('/api/health', async () => ({ ok: true, mode: cfg.providerMode, time: now(), ...benchmarkInfo() }));
+  app.get('/api/health', async () => {
+    // 服务配置预检只给「好没好 / 有几项」的计数，公众可见，绝不透出具体缺哪个密钥
+    const issues = S.providerIssues?.() || [];
+    return { ok: true, mode: cfg.providerMode, time: now(), ...benchmarkInfo(), providersReady: issues.length === 0, providerIssueCount: issues.length };
+  });
   app.get('/api/meta', async () => ({
     industries: INDUSTRIES, goals: GOAL_KEYS.map((k) => ({ key: k, short: GOALS[k].short, desc: GOALS[k].positioning, cta: GOALS[k].cta })),
     platforms: Object.entries(PLATFORMS).map(([k, v]) => ({ key: k, ...v })), providerMode: cfg.providerMode, embeddedMockClient: cfg.embeddedMockClient,
@@ -283,13 +268,8 @@ export function registerRoutes(app) {
   });
   app.post('/api/projects/:id/benchmarks/manual', async (req) => {
     const p = own(req);
-    const url = String(req.body?.url || '');
-    let id = url.match(/(?:video\/|modal_id=)(\d{15,20})/)?.[1];
-    // 红狐通道开着：分享口令 / v.douyin.com 短链接也认（服务端跟一次跳转拿到作品 ID，不花钱）
-    const share = url.match(/https?:\/\/v\.douyin\.com\/[A-Za-z0-9_-]+\/?/)?.[0];
-    if (!id && share && S.useRedfox?.('douyin')) id = await resolveDouyinShortLink(share);
-    if (!id) throw bad('请粘贴抖音视频的完整链接（包含 /video/ 数字 ID），短链接请先在浏览器打开后复制地址栏');
-    const item = { platform: 'douyin', id, url: `https://www.douyin.com/video/${id}`, ...(share ? { shareUrl: share } : {}), type: 'video', title: req.body?.title || '手动添加的对标', stats: {}, manual: true };
+    const { id, url, shareUrl } = await parseDouyinLink(S, req.body?.url);
+    const item = { platform: 'douyin', id, url, ...(shareUrl ? { shareUrl } : {}), type: 'video', title: req.body?.title || '手动添加的对标', stats: {}, manual: true };
     const bid = newId('bm');
     db.run(`INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,platform,item_id) DO NOTHING`, bid, p.id, p.account_id, 'douyin', id, item, 0, '你手动添加的对标', 'candidate', now());
     S.updateProject(p.id, { stage: p.stage === 'keywords' ? 'benchmarks' : p.stage });
@@ -1028,7 +1008,7 @@ export async function projectView(S, pid) {
   const person = p.person?.portraitId ? await portraitView(S, p.person.portraitId) : null;
   const fp = p.settings.findProgress;
   return {
-    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, briefRaw: p.briefRaw || '', mentions: p.mentions,
+    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, videoType: p.settings?.videoType || '', briefRaw: p.briefRaw || '', mentions: p.mentions,
     readyCount: segments.filter((x) => x.status === 'preview_ready').length, expiresAt: p.expires_at, startedAt: p.started_at,
     id: p.id, name: p.name, industry: p.industry, goal: p.goal, goalInfo: { short: goalOf(p.goal).short, cta: goalOf(p.goal).cta }, brief: p.brief, platform: p.platform, stage: p.stage, autoMode: !!p.auto_mode,
     findProgress: fp ? { status: fp.status, text: scrub(fp.text), picked: fp.picked || 0, target: fp.target || 5, seen: fp.seen || 0, jobId: fp.jobId, updatedAt: fp.updatedAt, autoContinue: fp.autoContinue, risk: fp.risk ? { ...fp.risk, reason: scrub(fp.risk.reason) } : null } : null, findFeedback: scrub(p.find_feedback), settings: { bgm: p.settings.bgm, subtitles: p.settings.subtitles, voiceId: p.settings.voiceId, voiceSpeed: p.settings.voiceSpeed, extraAll: p.settings.extraAll },

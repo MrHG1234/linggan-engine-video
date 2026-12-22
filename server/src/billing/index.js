@@ -18,10 +18,32 @@ export function makeBilling(db, cfg, { onLowBalance = () => {} } = {}) {
   const lowLine = (B.creditPerYuan || 100) * 10;
   // 每笔向上取整；1e-9 防止浮点把 20.000000001 取成 21
   const toCredits = (yuan) => { const v = Math.max(0, Number(yuan) || 0) * B.creditPerYuan * B.markup; return v > 0 ? Math.ceil(v - 1e-9) : 0; };
+  // 在途预留（2026-12-22）：并发调用同时通过预检、之后才一起 record 时，只看已扣积分会把余额/单条上限打穿。
+  // 预检时把「已通过但还没 record」的估算积分记在这里，下一次预检把它当已占用；调用结束 release（幂等）。
+  const pendingAcc = new Map(); // accountId → 在途估算积分
+  const pendingProj = new Map(); // projectId → 在途估算积分
+  const pendingOf = (map, key) => (key && map.get(key)) || 0;
+  const addPending = (map, key, delta) => {
+    if (!key || !delta) return;
+    const v = r2((map.get(key) || 0) + delta);
+    if (v > 1e-9) map.set(key, v); else map.delete(key);
+  };
   const ledger = (accountId, delta, { reason, ref = null, projectId = null, kind }) => {
     const bal = api.balance(accountId);
     db.run('INSERT INTO credit_ledger(id,account_id,delta,balance,reason,ref,created_at,project_id,kind) VALUES(?,?,?,?,?,?,?,?,?)', newId('cl'), accountId, delta, bal, reason, ref, now(), projectId, kind);
     return bal;
+  };
+  // 预检核心（2026-12-22）：余额扣除同账号在途预留后仍需 ≥ need；单条上限按「已扣 + 本项目在途 + 本次」算。
+  const checkSpend = (accountId, need, what, projectId) => {
+    const bal = api.balance(accountId);
+    const pendA = pendingOf(pendingAcc, accountId);
+    if (bal - pendA < need || bal <= 0) throw new AppError(ERR.INSUFFICIENT_CREDITS, '余额不足，充值后继续', { details: { need, balance: bal, pending: r2(pendA), what } });
+    if (projectId && need > 0 && B.maxCreditsPerVideo > 0) {
+      const used = api.projectCredits(projectId);
+      const pendP = pendingOf(pendingProj, projectId);
+      const committed = r2(used + pendP);
+      if (committed + need > B.maxCreditsPerVideo) throw new AppError(ERR.CREDIT_CAP, `这条视频已用 ${Math.ceil(committed)} 积分，${what}还需约 ${Math.ceil(need)} 积分，会超过单条上限 ${B.maxCreditsPerVideo} 积分，已暂停。可以减少重做次数，或联系我们调整上限。`, { details: { used, pending: pendP, need, cap: B.maxCreditsPerVideo } });
+    }
   };
   const api = {
     onGrant: null, // 充值/加积分后回调（用于「余额不足」断点自动续做）
@@ -45,17 +67,39 @@ export function makeBilling(db, cfg, { onLowBalance = () => {} } = {}) {
     /**
      * 预检：余额够不够、会不会超过单条上限。estimateYuan 是成本（元），内部按规则换算积分。
      * 文案只出现积分，不出现成本。
+     * 2026-12-22：计入在途预留（pending），但自身不占预留（一次性预检的调用方不 release，不能泄漏）。
      */
     beforeSpend(accountId, estimateYuan, what = '', { projectId = null } = {}) {
       if (!accountId) return 0;
       const need = toCredits(estimateYuan);
-      const bal = api.balance(accountId);
-      if (bal < need || bal <= 0) throw new AppError(ERR.INSUFFICIENT_CREDITS, '余额不足，充值后继续', { details: { need, balance: bal, what } });
-      if (projectId && need > 0 && B.maxCreditsPerVideo > 0) {
-        const used = api.projectCredits(projectId);
-        if (used + need > B.maxCreditsPerVideo) throw new AppError(ERR.CREDIT_CAP, `这条视频已用 ${Math.ceil(used)} 积分，${what}还需约 ${Math.ceil(need)} 积分，会超过单条上限 ${B.maxCreditsPerVideo} 积分，已暂停。可以减少重做次数，或联系我们调整上限。`, { details: { used, need, cap: B.maxCreditsPerVideo } });
-      }
+      checkSpend(accountId, need, what, projectId);
       return need;
+    },
+    /**
+     * 预检并占用「在途预留」（2026-12-22）：并发调用各自 reserve，只有余额/单条上限扣掉其他在途预留后仍够的才通过。
+     * 返回句柄 { need, accountId, projectId, release() }；调用方在调用结束（成功 record 消耗或失败）后 release，
+     * release 幂等；record 时带上 reservation 也会自动消耗它。
+     */
+    reserve(accountId, estimateYuan, what = '', { projectId = null } = {}) {
+      if (!accountId) return { need: 0, accountId: null, projectId, release() {} };
+      const need = toCredits(estimateYuan);
+      checkSpend(accountId, need, what, projectId);
+      addPending(pendingAcc, accountId, need);
+      addPending(pendingProj, projectId, need);
+      let released = false;
+      return {
+        need, accountId, projectId,
+        release() {
+          if (released) return;
+          released = true;
+          addPending(pendingAcc, accountId, -need);
+          addPending(pendingProj, projectId, -need);
+        },
+      };
+    },
+    /** 当前在途预留（诊断/测试用）：{ account, project } */
+    pending(accountId, projectId = null) {
+      return { account: r2(pendingOf(pendingAcc, accountId)), project: r2(pendingOf(pendingProj, projectId)) };
     },
     /**
      * 记录一次真实成本并按规则扣积分（允许扣成负数，避免已经花出去的钱记不上；之后的预检会阻断）
@@ -63,6 +107,7 @@ export function makeBilling(db, cfg, { onLowBalance = () => {} } = {}) {
      * @returns {{ costId: string, credits: number }}
      */
     record(e) {
+      if (e.reservation) e.reservation.release?.(); // 2026-12-22：消耗在途预留（幂等，S.llm 的 finally 再调也无妨）
       const costYuan = Math.max(0, Number(e.costYuan) || 0);
       const credits = toCredits(costYuan);
       const label = e.label || CUSTOMER_KIND[e.kind] || 'AI 处理';

@@ -3,7 +3,7 @@
 // ③ 合成中文案只读、不能再改。状态全部来自服务端，刷新 / 重开都能接着看。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Play, Pause, Check, RefreshCw, ChevronDown, ChevronRight, Coins, Clapperboard, Send, RotateCcw, Volume2, Music } from 'lucide-react';
+import { Play, Pause, Check, RefreshCw, ChevronDown, ChevronRight, Coins, Clapperboard, Send, RotateCcw, Volume2, Music, UserRound } from 'lucide-react';
 import { post, patch } from '../../lib/api.js';
 import { useApp } from '../../lib/store.jsx';
 import { AsyncButton, Button, Modal, Progress } from '../../components/ui.jsx';
@@ -326,9 +326,14 @@ export default function Making({ p, reload }) {
   const noNarration = p.storyboard?.narration?.present === false && !sc?.lines?.some((l) => l.text);
   const curStep = noNarration ? (allReady ? 4 : 3) : !sc ? 1 : !sc.voice || voiceBusy ? 2 : !allReady ? 3 : 4;
   const [open, setOpen] = useState(() => ({ copy: curStep === 1 || curStep === 2 && false, voice: curStep === 2, segs: curStep >= 3 }));
+  // 2026-12-22 等待态（quiet）：制作中默认只显示进度和「想改哪里？」，
+  // 原视频 / 文案 / 配音 / 分段 / 背景人物 / 说一句都收进「详情」，点对应入口才展开，用户可以直接等结果。
+  const [detail, setDetail] = useState(false);
+  const [focus, setFocus] = useState(''); // 从快捷入口进详情时默认展开哪一块
   const [target, setTarget] = useState('all');
   const [musicOpen, setMusicOpen] = useState(false);
   const [say, setSay] = useState('');
+  const [pvId, setPvId] = useState(null); // 等待态里点小段缩略图打开的预览（复用 SegPreview）
   const [lines, setLines] = useState(sc?.lines || []);
   const [askRedo, setAskRedo] = useState(0);
   const [pay, setPay] = useState(false);
@@ -337,6 +342,8 @@ export default function Making({ p, reload }) {
   const saving = useRef(new Map());
 
   useEffect(() => { setLines(sc?.lines || []); }, [sc?.id, JSON.stringify(sc?.lines?.map((l) => l.text))]);
+  // 换了一条作品：回到等待态，不把上一条的详情展开带过来
+  useEffect(() => { setDetail(false); setFocus(''); setPvId(null); }, [p.id]);
   // 步骤往前走时自动展开对应的块（客户手动收起的不会被反复拉开）
   const autoRef = useRef(curStep);
   useEffect(() => {
@@ -386,6 +393,64 @@ export default function Making({ p, reload }) {
   const curSeg = segs.find((s) => ['done', 'new', 'making', 'redo'].includes(s.view.key));
   const src = p.storyboard?.source;
 
+  // —— 等待态（2026-12-22）——
+  const quiet = !detail;
+  const openDetail = (k) => {
+    setOpen({ copy: k === 'copy', voice: k === 'voice', segs: k === 'segs' });
+    setFocus(k);
+    setDetail(true);
+    if (k === 'say') requestAnimationFrame(() => comp.current?.focus());
+  };
+  const fj = p.jobs.find((j) => j.type === 'finalize');
+  const segPv = (s) => (s.previews || []).find((c) => c.id === s.chosenId) || (s.previews || [])[0] || null;
+  const curMaking = segs.find((s) => ['making', 'redo'].includes(s.view.key));
+  const askMusic = p.music?.plan === 'ask';
+  // 进度优先用后台 make 任务的真实进度（0~1）；拿不到（或还是 0）就退回按阶段 / 已好段数的估算，取两者大的避免倒退
+  const makeJob = (p.jobs || []).find((j) => j.type === 'make' && ['queued', 'running', 'waiting'].includes(j.status));
+  // 还有 make 任务在跑 = 后端会在全部段好了之后自动合成；没有 make 任务（比如从成片页回来「重做这段」）就要手动点「合成成片」
+  const autoCompose = allReady && !finalizing && !askMusic && !!makeJob;
+  const waitTitle = finalizing ? '正在合成成片'
+    : allReady ? (askMusic ? '每段都好了，就差选背景音乐' : autoCompose ? '每段都好了，正在合成成片…' : '每段都好了，可以合成成片')
+      : curStep === 1 ? '正在看原视频、写文案…'
+        : curStep === 2 ? '正在配音…'
+          : segs.length ? `正在做第 ${Math.min((curMaking?.index ?? ready) + 1, segs.length)} 段` : '正在准备分段…';
+  const waitSub = finalizing ? '在后台进行，可以离开页面，好了会通知你'
+    : allReady ? (askMusic ? '选好背景音乐就开始合成' : autoCompose ? '正在自动合成成片，马上就好' : '点右下角「合成成片」马上出成片')
+      : segs.length ? `已好 ${ready}/${segs.length} 段` : '好了会自动接着往下做';
+  const makeProg = Number(makeJob?.progress);
+  const realPct = Number.isFinite(makeProg) && makeProg > 0 ? Math.min(makeProg, 0.99) : 0;
+  const estPct = curStep === 1 ? 0.08
+    : curStep === 2 ? 0.25
+      : allReady ? 0.95
+        : 0.3 + 0.6 * (segs.length ? ready / segs.length : 0);
+  const waitPct = finalizing ? (fj?.progress || 0) : Math.max(estPct, realPct);
+  // 需要用户处理 / 了解的状态永远放在最上面，不会被折叠
+  const canRetry = p.failed?.retryable !== false;
+  const banners = (<>
+    {p.failed && !finalizing && (canRetry
+      ? <Banner tone="gold" title="这一条没做下去"
+          actions={<AsyncButton size="sm" variant="primary" onClick={async () => { await post(`/api/projects/${p.id}/resume`); reload(); }}>重试</AsyncButton>}>
+          {p.failed.error} 已经做好的都保留着，点重试会从这里接着做。
+        </Banner>
+      : <Banner tone="gold" title="这一条没做下去"
+          actions={<Button size="sm" variant="primary" onClick={() => nav('/')}>回首页</Button>}>
+          {p.failed.error} 已经做好的都保留着，不用反复重试。
+        </Banner>)}
+    {p.music?.plan === 'ask' && !finalizing && <Banner tone="gold" title="背景音乐要你选一下"
+      actions={<Button size="sm" variant="primary" onClick={() => setMusicOpen(true)}>选音乐</Button>}>
+      {p.music.askText}。可以仍然用原片的、换成你自己的音乐，或者不要音乐。
+    </Banner>}
+    {p.paused && !finalizing && <Banner tone="gold" title="已全部暂停"
+      actions={<AsyncButton size="sm" variant="primary" onClick={async () => { await post(`/api/projects/${p.id}/resume`); reload(); }}>继续</AsyncButton>}>
+      正在做的那一段会做完，后面的不再开始。已经好的都不动。
+    </Banner>}
+    {p.needCredits && <Banner tone="gold" title="余额不足，充值后继续"
+      actions={<Button size="sm" variant="primary" onClick={() => setPay(true)}>去充值</Button>}>
+      已经做好的都保留着，充值后会从这里自动接着做。
+    </Banner>}
+    {finalizing && <Banner tone="green" title="正在合成成片">在后台进行，可以离开页面，好了会通知你。</Banner>}
+  </>);
+
   return (
     <div className="wk">
       <div className="wk-head">
@@ -395,75 +460,117 @@ export default function Making({ p, reload }) {
             照着{author ? ` @${author} ` : '你选的这条'}的爆款做{mentions.length ? ` · ${mentions.join(' · ')}` : ''}
           </div>
         </div>
-        <StepBand cur={curStep} />
+        {!quiet && <StepBand cur={curStep} />}
         <div className="row" style={{ marginLeft: 'auto', gap: 8 }}>
+          {detail && <Button size="sm" icon={ChevronDown} onClick={() => setDetail(false)}>收起详情，只看进度</Button>}
           {!finalizing && (p.paused
             ? <AsyncButton icon={Play} onClick={async () => { await post(`/api/projects/${p.id}/resume`); reload(); }}>继续</AsyncButton>
             : <AsyncButton icon={Pause} onClick={async () => { await post(`/api/projects/${p.id}/pause`); reload(); }}>全部暂停</AsyncButton>)}
         </div>
       </div>
 
-      <div className="wk-body">
-        <div className="wk-orig">
-          <div className="row" style={{ justifyContent: 'space-between' }}><span className="sm" style={{ fontWeight: 600 }}>原视频</span><span className="xs faint">一直在这里，方便对照</span></div>
-          {src?.url
-            ? <video src={src.url} poster={src.cover} controls playsInline />
-            : <div className="vf">{src?.cover ? <img src={src.cover} alt="" referrerPolicy="no-referrer" /> : null}<span className="segmask"><span className="spin" /><span className="xs" style={{ marginTop: 6 }}>正在看原视频…</span></span></div>}
-          {curSeg && <span className="tag lav" style={{ alignSelf: 'flex-start' }}>对照第 {curSeg.index + 1} 段</span>}
-          <div className="xs faint" style={{ lineHeight: 1.6 }}>
-            <Music size={13} style={{ verticalAlign: -2 }} /> {musicLine}
-            {' '}<button type="button" className="link-btn" onClick={() => setMusicOpen(true)}>换音乐</button>
+      <div className={`wk-body ${quiet ? 'wk-body-quiet' : ''}`}>
+        {!quiet && (
+          <div className="wk-orig">
+            <div className="row" style={{ justifyContent: 'space-between' }}><span className="sm" style={{ fontWeight: 600 }}>原视频</span><span className="xs faint">一直在这里，方便对照</span></div>
+            {src?.url
+              ? <video src={src.url} poster={src.cover} controls playsInline />
+              : <div className="vf">{src?.cover ? <img src={src.cover} alt="" referrerPolicy="no-referrer" /> : null}<span className="segmask"><span className="spin" /><span className="xs" style={{ marginTop: 6 }}>正在看原视频…</span></span></div>}
+            {curSeg && <span className="tag lav" style={{ alignSelf: 'flex-start' }}>对照第 {curSeg.index + 1} 段</span>}
+            <div className="xs faint" style={{ lineHeight: 1.6 }}>
+              <Music size={13} style={{ verticalAlign: -2 }} /> {musicLine}
+              {' '}<button type="button" className="link-btn" onClick={() => setMusicOpen(true)}>换音乐</button>
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="wk-right">
-          {p.failed && !finalizing && <Banner tone="gold" title="这一条没做下去"
-            actions={<AsyncButton size="sm" variant="primary" onClick={async () => { await post(`/api/projects/${p.id}/resume`); reload(); }}>重试</AsyncButton>}>
-            {p.failed.error} 已经做好的都保留着，点重试会从这里接着做。
-          </Banner>}
-          {p.music?.plan === 'ask' && !finalizing && <Banner tone="gold" title="背景音乐要你选一下"
-            actions={<Button size="sm" variant="primary" onClick={() => setMusicOpen(true)}>选音乐</Button>}>
-            {p.music.askText}。可以仍然用原片的、换成你自己的音乐，或者不要音乐。
-          </Banner>}
-          {p.paused && !finalizing && <Banner tone="gold" title="已全部暂停"
-            actions={<AsyncButton size="sm" variant="primary" onClick={async () => { await post(`/api/projects/${p.id}/resume`); reload(); }}>继续</AsyncButton>}>
-            正在做的那一段会做完，后面的不再开始。已经好的都不动。
-          </Banner>}
-          {p.needCredits && <Banner tone="gold" title="余额不足，充值后继续"
-            actions={<Button size="sm" variant="primary" onClick={() => setPay(true)}>去充值</Button>}>
-            已经做好的都保留着，充值后会从这里自动接着做。
-          </Banner>}
-          {finalizing && <Banner tone="green" title="正在合成成片">在后台进行，可以离开页面，好了会通知你。</Banner>}
+          {banners}
 
           {/* 等你给每套衣服选产品时，这张卡是唯一要你处理的事：放最前面（卡片本身是金色描边，不再另挂一条横幅） */}
           {p.looks?.waiting && <LooksBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} />}
           {/* 卡点变装：等你确认造型时同样放最前面 */}
           {p.styling?.waiting && <StylingBlock p={p} reload={reload} finalizing={finalizing} />}
-          <RefsBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} />
-          {!p.looks?.waiting && <LooksBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} />}
-          {p.styling && !p.styling.waiting && <StylingBlock p={p} reload={reload} finalizing={finalizing} />}
-          <CopyBlock p={p} sc={sc} curStep={curStep} noNarration={noNarration} open={open.copy} onToggle={() => setOpen((o) => ({ ...o, copy: !o.copy }))}
-            lines={lines} setLines={setLines} saveLine={saveLine} finalizing={finalizing} />
-          <VoiceBlock p={p} noNarration={noNarration} open={open.voice} onToggle={() => setOpen((o) => ({ ...o, voice: !o.voice, copy: o.voice ? o.copy : false }))} onVoice={() => { setTarget('voice'); comp.current?.focus(); }} />
-          <SegBlock p={p} open={open.segs} onToggle={() => setOpen((o) => ({ ...o, segs: !o.segs }))} onRedo={redoSeg} finalizing={finalizing} />
 
-          {finalizing && <FinalizeList p={p} syncing={syncing} />}
+          {quiet ? (
+            <>
+              {/* 等待态（2026-12-22）：只看进度 + 想改哪里，用户可以直接等结果 */}
+              <div className="wk-wait">
+                <div className="row" style={{ gap: 10 }}>
+                  {!finalizing && !askMusic && (!allReady || autoCompose) && <span className="spin" />}
+                  <b style={{ fontSize: 16 }}>{waitTitle}</b>
+                  <span className="xs faint">{waitSub}</span>
+                </div>
+                <Progress value={waitPct} />
+                {!finalizing && !allReady && <div className="xs faint">好了会提醒你，可以先离开页面去做别的。</div>}
+                {/* 出来一段冒一段：每做好一段就把缩略图显示出来，点开能看这一段（数据随实时刷新自动更新） */}
+                {segs.length > 0 && (
+                  <div className="wk-segs" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))', gap: 10, marginTop: 12 }}>
+                    {segs.map((s) => {
+                      const k = s.view?.key;
+                      const pv = segPv(s);
+                      const isDone = ['done', 'new'].includes(k);
+                      const busySeg = ['making', 'redo', 'queued'].includes(k);
+                      const ph = ({ making: '正在做', redo: '重做中', queued: '排队中', failed: '没做出来', paused: '已暂停', credits: '等充值后继续', todo: '还没开始' })[k] || '还没开始';
+                      return (
+                        <button key={s.id} type="button" className={`wk-seg s-${k}`} disabled={!isDone}
+                          onClick={isDone ? () => setPvId(s.id) : undefined}
+                          title={isDone ? `第 ${s.index + 1} 段 · 点开看看` : `第 ${s.index + 1} 段 · ${ph}`}
+                          style={{ position: 'relative', width: '100%', aspectRatio: '9 / 16', padding: 0, border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden', background: 'var(--surface-2)', cursor: isDone ? 'pointer' : 'default', opacity: isDone ? 1 : 0.6 }}>
+                          {isDone && pv?.thumbUrl && <img src={pv.thumbUrl} alt="" referrerPolicy="no-referrer" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }} />}
+                          {isDone && !pv?.thumbUrl && s.clipUrl && <video src={`${s.clipUrl}#t=0.1`} preload="metadata" muted playsInline style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }} />}
+                          {!isDone && (busySeg
+                            ? <span style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center' }}><span className="spin" /></span>
+                            : <span className="xs faint" style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', textAlign: 'center', padding: 4 }}>{ph}</span>)}
+                          <span className="xs" style={{ position: 'absolute', left: 6, bottom: 6, padding: '1px 6px', borderRadius: 6, background: 'rgba(11,11,16,.65)', color: '#fff' }}>第 {s.index + 1} 段</span>
+                          {k === 'new' && <span className="ov badge-tl" style={{ background: 'var(--accent)' }}>新出炉</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              {pvId && (() => { const ps = segs.find((x) => x.id === pvId); return ps ? <SegPreview seg={ps} video={segPv(ps)} onClose={() => setPvId(null)} onRedo={(s) => { setPvId(null); openDetail('segs'); redoSeg(s); }} finalizing={finalizing} /> : null; })()}
+              <div className="wk-quick">
+                <span className="xs faint" style={{ marginRight: 2 }}>想改哪里？</span>
+                <Button size="sm" icon={UserRound} disabled={finalizing} onClick={() => openDetail('refs')}>换人物 / 背景</Button>
+                <Button size="sm" icon={Volume2} disabled={finalizing} onClick={() => openDetail('voice')}>换配音</Button>
+                <Button size="sm" icon={Music} disabled={finalizing} onClick={() => setMusicOpen(true)}>换音乐</Button>
+                <Button size="sm" icon={RefreshCw} disabled={finalizing} onClick={() => openDetail('copy')}>改文案</Button>
+                <Button size="sm" icon={Clapperboard} disabled={finalizing} onClick={() => openDetail('segs')}>看分段</Button>
+                <Button size="sm" icon={Send} disabled={finalizing} onClick={() => openDetail('say')}>说一句</Button>
+                <button type="button" className="link-btn xs" style={{ marginLeft: 'auto' }} onClick={() => openDetail('all')}>全部详情</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <RefsBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} defaultOpen={focus === 'refs'} />
+              {!p.looks?.waiting && <LooksBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} defaultOpen={false} />}
+              {p.styling && !p.styling.waiting && <StylingBlock p={p} reload={reload} finalizing={finalizing} defaultOpen={false} />}
+              <CopyBlock p={p} sc={sc} curStep={curStep} noNarration={noNarration} open={open.copy} onToggle={() => setOpen((o) => ({ ...o, copy: !o.copy }))}
+                lines={lines} setLines={setLines} saveLine={saveLine} finalizing={finalizing} />
+              <VoiceBlock p={p} noNarration={noNarration} open={open.voice} onToggle={() => setOpen((o) => ({ ...o, voice: !o.voice, copy: o.voice ? o.copy : false }))} onVoice={() => { setTarget('voice'); comp.current?.focus(); }} />
+              <SegBlock p={p} open={open.segs} onToggle={() => setOpen((o) => ({ ...o, segs: !o.segs }))} onRedo={redoSeg} finalizing={finalizing} />
 
-          <div className={`say ${finalizing ? 'is-off' : ''}`}>
-              <span className="xs faint">针对</span>
-              <div className="seg-tabs">
-                {[['all', '整条'], ['script', '文案'], ['voice', '配音']].map(([k, l]) => (
-                  <button key={k} type="button" className={target === k ? 'on' : ''} onClick={() => setTarget(k)}>{l}</button>
-                ))}
-                <Picker size="sm" width={104} popWidth={230} showThumb={false} placeholder="第 n 段" value={target.startsWith('seg:') ? target : ''} onChange={(v) => setTarget(v || 'all')}
-                  options={segs.map((s) => ({ value: `seg:${s.id}`, label: `第 ${s.index + 1} 段`, sub: `${rangeText(s.start || 0, s.end || 0)}${s.part ? ` · ${s.part}` : ''}` }))} />
+              {finalizing && <FinalizeList p={p} syncing={syncing} />}
+
+              <div className={`say ${finalizing ? 'is-off' : ''}`}>
+                  <span className="xs faint">针对</span>
+                  <div className="seg-tabs">
+                    {[['all', '整条'], ['script', '文案'], ['voice', '配音']].map(([k, l]) => (
+                      <button key={k} type="button" className={target === k ? 'on' : ''} onClick={() => setTarget(k)}>{l}</button>
+                    ))}
+                    <Picker size="sm" width={104} popWidth={230} showThumb={false} placeholder="第 n 段" value={target.startsWith('seg:') ? target : ''} onChange={(v) => setTarget(v || 'all')}
+                      options={segs.map((s) => ({ value: `seg:${s.id}`, label: `第 ${s.index + 1} 段`, sub: `${rangeText(s.start || 0, s.end || 0)}${s.part ? ` · ${s.part}` : ''}` }))} />
+                  </div>
+                  <div className="say-in">
+                    <Composer ref={comp} value={say} onChange={setSay} minRows={1} onNew={(k, ins) => bridge.current?.open(k, ins)} onSubmit={send}
+                      placeholder={{ all: '想改哪里，说一句。比如「语速快一点」「第 2 段笑得自然些」', script: '文案想怎么改？比如：第 2 句说得更口语一点', voice: '换个 @声音，或者说「语速快一点」' }[target] || '这一段想怎么改？比如：产品拿近一点'} />
+                  </div>
+                <AsyncButton variant="primary" className="say-send" disabled={finalizing || !briefText(say).trim()} onClick={send}><Send size={16} /></AsyncButton>
               </div>
-              <div className="say-in">
-                <Composer ref={comp} value={say} onChange={setSay} minRows={1} onNew={(k, ins) => bridge.current?.open(k, ins)} onSubmit={send}
-                  placeholder={{ all: '想改哪里，说一句。比如「语速快一点」「第 2 段笑得自然些」', script: '文案想怎么改？比如：第 2 句说得更口语一点', voice: '换个 @声音，或者说「语速快一点」' }[target] || '这一段想怎么改？比如：产品拿近一点'} />
-              </div>
-            <AsyncButton variant="primary" className="say-send" disabled={finalizing || !briefText(say).trim()} onClick={send}><Send size={16} /></AsyncButton>
-          </div>
+            </>
+          )}
 
           <div className="wk-foot">
             <span className="sm faint grow">

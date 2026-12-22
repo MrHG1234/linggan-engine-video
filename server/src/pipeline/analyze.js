@@ -1,9 +1,10 @@
 // 看懂原视频：客户端下载 + ffmpeg 切镜头/抽帧/切段 + 上传 → 服务端 ASR（字级时间戳）→ 视觉逐镜头标注 → LLM 汇总 → 分镜 JSON。
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { id as newId, now, j } from '../db/index.js';
 import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks } from '@lj/shared';
-import { probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
-import { NonRetryableError } from '../queue/index.js';
+import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
+import { NonRetryableError, CancelledError } from '../queue/index.js';
 import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround } from './texts.js';
 import { recordOverlays } from './text-plan.js';
 import { patchBenchmarkItem, stripAgentItem, ownKey } from './fetch-source.js';
@@ -11,6 +12,167 @@ import { analysisTimeline } from './timeline.js';
 import { isBeatOutfit } from './outfit-whole.js';
 
 const FRAME_LABEL = { first: '首帧(first)', mid: '中间帧(mid)', last: '尾帧(last)' };
+
+/**
+ * 限并发跑一批、按输入顺序返回（2026-12-21 提速）。
+ * 逐镜头看图原来是 for + await 串行，镜头越多越慢；这里保持顺序不变，但同时在跑的镜头压到 limit 个。
+ * 任一项抛错就把「还没开始的」全部停掉（fail-fast）：余额不足 / 超上限时不该再接着花后面几十个镜头的钱。
+ * 已经在跑的那几个没法中途取消，但它们的错也会被收集，最后统一抛出第一个错（保持调用方看到的原因不变）。
+ */
+async function mapLimit(list, limit, fn) {
+  const out = new Array(list.length);
+  let i = 0;
+  let err = null;
+  const worker = async () => {
+    while (i < list.length && !err) {
+      const k = i++;
+      try { out[k] = await fn(list[k], k); } catch (e) { if (!err) err = e; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, list.length)) }, worker));
+  if (err) throw err;
+  return out;
+}
+
+/**
+ * 进程内「同一个任务的同一步只跑一次」（2026-12-21）。
+ * ctx.step 的检查点要等 fn() 跑完才落库；分轨改成「先起头、拼分镜前才收」之后，
+ * 万一主链路在收结果之前抛错（余额不足、汇总失败、切不出段），任务会重试，
+ * 而库里的 bgm 还没有 done 记录 —— 于是同一笔分轨再跑一次、再扣一次钱。
+ * 这里按 jobId+step 缓存进行中的 promise：重试时直接复用那一次，不重复花钱。
+ * 跑完（含失败）即从表里摘掉，不影响下次真正需要重做。
+ */
+const INFLIGHT = new Map();
+function onceStep(ctx, key, fn) {
+  const k = `${ctx.job.id}:${key}`;
+  const cur = INFLIGHT.get(k);
+  if (cur) return cur;
+  const p = ctx.step(key, fn);
+  INFLIGHT.set(k, p);
+  p.then(() => INFLIGHT.delete(k), () => INFLIGHT.delete(k));
+  return p;
+}
+
+/**
+ * 任务级取消闸门（2026-12-22，A7）：主链路终态失败（取消 / 余额不足 / 超上限 / 参数错等不会自动重试的错）时置位，
+ * 后台还在跑的 bgm / overlays 在开始下一项（LLM、分轨、转写、ffmpeg）之前检查一下，已置位就直接抛 CancelledError 退出，
+ * 不再继续排新任务、继续花钱。可自动重试的错不置位：onceStep 要靠那次还在跑的 promise 给重试复用，避免重复扣费。
+ * check() 同时顺手调 ctx.checkCancel()：正在排队的任务被用户取消时，主链路循环也能尽快停。
+ */
+export function makeAbortGate(ctx) {
+  const gate = { aborted: false, reason: '' };
+  gate.stop = (reason = '') => { if (!gate.aborted) { gate.aborted = true; gate.reason = String(reason || ''); } };
+  gate.isAborted = () => gate.aborted;
+  gate.check = () => {
+    if (gate.aborted) throw new CancelledError();
+    if (typeof ctx?.checkCancel === 'function') {
+      try { ctx.checkCancel(); } catch (e) { gate.stop(e?.code || ERR.CANCELLED); throw e; }
+    }
+  };
+  return gate;
+}
+
+/**
+ * 主链路这个错会不会让任务就此停下（不再自动重试）—— 和 queue.fail 的判断口径一致（2026-12-22）。
+ * 只有终态失败才值得去掐后台任务；还能自动重试的错，后台任务跑完的结果重试时 onceStep 直接复用。
+ */
+export function isTerminalError(e) {
+  if (!e) return false;
+  if (e?.nonRetryable) return true;
+  return [ERR.CANCELLED, ERR.INSUFFICIENT_CREDITS, ERR.CREDIT_CAP, ERR.BAD_INPUT, ERR.PROVIDER_CONFIG, ERR.PROVIDER_REJECT, ERR.CONTENT_BLOCKED].includes(e?.code);
+}
+
+/**
+ * 帧 dataURL 复用缓存（2026-12-22，B2）：同一次「看原视频」里逐镜头看图已经下载 / 缩放过的帧，风格锚直接复用，
+ * 不再重复下载 + 再跑一遍缩放；同一个 key 的并发请求共用同一个 promise。失败不缓存（下次还能重试）。
+ */
+export function makeFrameCache() {
+  const m = new Map();
+  const kOf = (key, maxEdge) => `${maxEdge}:${key}`;
+  return {
+    has(key, maxEdge = 1280) { return m.has(kOf(key, maxEdge)); },
+    load(key, maxEdge, fn) {
+      const k = kOf(key, maxEdge);
+      const hit = m.get(k);
+      if (hit) return hit;
+      const p = Promise.resolve().then(fn);
+      m.set(k, p);
+      p.catch(() => { if (m.get(k) === p) m.delete(k); });
+      return p;
+    },
+  };
+}
+
+/** 取一帧的 dataURL（先查复用缓存，再走 S.dataUrlOfKey） */
+function frameUrl(S, cache, key, dir, maxEdge = 1280) {
+  if (!cache) return S.dataUrlOfKey(key, dir, { maxEdge });
+  return cache.load(key, maxEdge, () => S.dataUrlOfKey(key, dir, { maxEdge }));
+}
+
+/** 帧的展示标签：首/中/尾沿用 FRAME_LABEL，长镜头补帧用「补帧(extraN)」 */
+export function frameLabel(k) {
+  if (FRAME_LABEL[k]) return FRAME_LABEL[k];
+  const m = /^extra(\d+)$/.exec(String(k || ''));
+  return m ? `补帧(extra${m[1]})` : String(k);
+}
+
+/**
+ * 长镜头自适应补帧（2026-12-22，B1）：镜头超过 longShotSec 时只送首/中/尾三帧容易漏掉中间内容，
+ * 在已送帧之间的空隙里均匀补抽若干帧（从原视频抽），上限 maxExtra 控制成本；短镜头 / 只送 1 张时返回空（行为不变）。
+ * 纯函数：返回按时间升序的 [{ key: 'extra1', t }]，t 始终在 (shot.start, shot.end) 内且避开发送点。
+ */
+export function planShotExtraFrames(shot, sent = ['first', 'mid', 'last'], { longShotSec = 4, maxExtra = 2 } = {}) {
+  const start = Number(shot?.start), end = Number(shot?.end);
+  const dur = Number.isFinite(Number(shot?.duration)) ? Number(shot.duration) : end - start;
+  const cap = Math.max(0, Math.min(4, Math.floor(Number(maxExtra) || 0)));
+  if (!(dur > longShotSec) || !(end > start) || cap <= 0) return [];
+  if (!Array.isArray(sent) || sent.length < 2) return [];
+  const frac = { first: 0, mid: 0.5, last: 1 };
+  const pts = [...new Set(sent.map((k) => frac[k]).filter((x) => x != null))].sort((a, b) => a - b);
+  if (pts.length < 2) return [];
+  const gaps = [];
+  for (let i = 0; i < pts.length - 1; i++) gaps.push({ a: pts[i], b: pts[i + 1], m: 0 });
+  // 名额按「当前最宽的子间隔」贪心分配：两个 0.5 间隔各补 1 帧；只有一个大间隔时按三等分补 2 帧
+  for (let left = cap; left > 0; left--) {
+    const g = gaps.slice().sort((x, y) => (y.b - y.a) / (y.m + 1) - (x.b - x.a) / (x.m + 1))[0];
+    if (!g) break;
+    g.m++;
+  }
+  const times = [];
+  for (const g of gaps) {
+    for (let k = 0; k < g.m; k++) {
+      const f = g.a + ((g.b - g.a) * (k + 1)) / (g.m + 1);
+      times.push(Math.round((start + dur * f) * 1000) / 1000);
+    }
+  }
+  times.sort((a, b) => a - b);
+  return times.map((t, i) => ({ key: `extra${i + 1}`, t: Math.max(start, Math.min(end, t)) }));
+}
+
+/**
+ * 补帧标签归位（2026-12-22，B1）：shotVision 提示词约定 texts[].frames 只能是 first/mid/last 之一。
+ * 模型若把某处文字标到补帧（extraN）上，按补帧的时间位置就近归到首 / 中 / 尾帧，保持下游 collectTexts 的契约不被破坏。
+ */
+export function normalizeTextFrames(out, extras = [], shot = {}) {
+  if (!out || !Array.isArray(out.texts) || !extras?.length) return out;
+  const base = ['first', 'mid', 'last'];
+  const start = Number(shot.start ?? 0), end = Number(shot.end ?? 0);
+  const pos = { first: 0, mid: 0.5, last: 1 };
+  for (const e of extras) pos[e.key] = (Number(e.t) - start) / Math.max(0.001, end - start);
+  const nearest = (k) => {
+    if (base.includes(k)) return k;
+    if (pos[k] == null) return null;
+    let best = null, bd = Infinity;
+    for (const b of base) { const d = Math.abs(pos[b] - pos[k]); if (d < bd) { bd = d; best = b; } }
+    return best;
+  };
+  const texts = out.texts.map((t) => {
+    if (!t || !Array.isArray(t.frames)) return t;
+    const mapped = [...new Set(t.frames.map((k) => nearest(String(k).replace(/^.*\((first|mid|last|extra\d+)\)$/, '$1'))).filter(Boolean))];
+    return mapped.length ? { ...t, frames: mapped } : t;
+  });
+  return { ...out, texts };
+}
 
 /**
  * 送给 AI 看的帧（2026-12-08 拍板 P9）：客户电脑照旧抽 3 张，这里只决定送几张给 AI 看。
@@ -22,26 +184,41 @@ const FRAME_LABEL = { first: '首帧(first)', mid: '中间帧(mid)', last: '尾�
  * 先用免费规则判断像不像换装，像才花一次看图的钱；长镜头从原视频按固定间隔抽帧（卡点变装常被当成一个长镜头）。
  * 出错只记一句、按一套衣服做，不挡看原视频（余额不足照常往外抛）。
  */
-export async function detectLooks(S, ctx, { item, manifestItem, shots, industry, sourceKey, duration, prefix }) {
+export async function detectLooks(S, ctx, { item, manifestItem, shots, industry, sourceKey, duration, prefix, srcFile = null, videoType = '' }) {
+  // P1-6：用户自选类型只是加速提示，不改变最终事实判断（口播 / 换装仍以识别结果为准）：
+  //   talk / product → 跳过换装检测（省掉一次看图调用）；outfit → 跳过基于标题的换装预筛，直接进入换装检测；'' → 保持原样。
+  const vt = ['outfit', 'talk', 'product'].includes(videoType) ? videoType : '';
   // 标题 / 描述：列表里存的和下载时拿到的都算（两边可能不一样，任一边像换装就看）
   const base = { ...(item || {}), ...(manifestItem || {}) };
   const join2 = (k) => [...new Set([item?.[k], manifestItem?.[k]].filter(Boolean))].join(' ');
   const fullItem = { ...base, title: join2('title'), desc: join2('desc') };
   if (!S.cfg.vision.looks) return { detected: false, reason: 'LOOKS_DETECT=off' };
-  const pre = outfitPrefilter({ item: fullItem, shots, industry });
+  if (vt === 'talk' || vt === 'product') {
+    return { detected: false, reason: vt === 'talk' ? '用户选的是出镜口播，跳过换装检测' : '用户选的是商品换物，跳过换装检测', skipped: 'videoType' };
+  }
+  const pre = vt === 'outfit' ? { run: true, reason: '用户选的是卡点变装' } : outfitPrefilter({ item: fullItem, shots, industry });
   if (!pre.run) return { detected: false, reason: pre.reason, skipped: 'rule' };
   const frames = pickLookFrames(shots, S.cfg.vision.looksMaxFrames, { sample: !!sourceKey });
   if (frames.length < 2) return { detected: false, reason: '能看的画面不够' };
   const dir = S.tmpDir('looks');
   try {
+    // 2026-12-22 提速（A4）：原来 for 循环里逐帧 await 抽帧 / 转 dataURL，帧多（最多 32 帧）时线性变慢；
+    // 改成限并发并行，结果仍按 frames 顺序回填（mapLimit 保持输入顺序），每个下标用唯一文件名 look_${i}.jpg 互不冲突。
+    // 单帧失败先兜住、等其余帧都结束再抛第一个错：避免 finally 的 rmTmp 和还在写的 ffmpeg 抢目录，错误语义不变。
     let src = null;
-    const images = [];
-    for (const [i, f] of frames.entries()) {
-      if (f.key) { images.push({ url: await S.dataUrlOfKey(f.key, dir, { maxEdge: 384 }), label: f.label }); continue; }
-      src = src || await S.localCopy(sourceKey, dir);
-      f.file = await extractFrame(src, f.t, join(dir, `look_${i}.jpg`), { width: 384 });
-      images.push({ url: await toDataUrl(f.file, { maxEdge: 384 }), label: f.label });
-    }
+    if (frames.some((f) => !f.key)) src = srcFile || await S.localCopy(sourceKey, dir);
+    const lookLimit = Math.max(1, Math.min(6, Number(S.cfg.vision?.looksConcurrency) || 4));
+    const got = await mapLimit(frames, lookLimit, async (f, i) => {
+      try {
+        if (f.key) return { image: { url: await S.dataUrlOfKey(f.key, dir, { maxEdge: 384 }), label: f.label } };
+        f.file = await extractFrame(src, f.t, join(dir, `look_${i}.jpg`), { width: 384 });
+        return { image: { url: await toDataUrl(f.file, { maxEdge: 384 }), label: f.label } };
+      } catch (e) { return { error: e }; }
+    });
+    const bad = got.find((x) => x.error);
+    if (bad) throw bad.error;
+    const images = got.map((x) => x.image);
+    ctx.checkCancel?.();
     const data = await S.llm(ctx, 'looks', { title: fullItem.title || fullItem.desc || '', music: fullItem.music?.title || '', durationSec: duration, shotCount: shots.length,
       outfits: shots.map((x) => ({ index: x.index, start: x.start, end: x.end, outfit: x.vision?.outfit || '' })), labels: frames.map((f) => f.label) },
     { vision: true, images, label: '看原视频', meta: { title: fullItem.title || '', frames } });
@@ -54,18 +231,18 @@ export async function detectLooks(S, ctx, { item, manifestItem, shots, industry,
     }
     return { ...out, prefilter: pre.reason, framesSent: frames.length };
   } catch (e) {
-    if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP) throw e;
+    if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e;
     ctx.warn(`穿搭没看出来，先按一套衣服做：${e.message}`);
     return { detected: false, reason: '看穿搭出错', error: e.message };
   } finally { S.rmTmp(dir); }
 }
 
 /** 换装点对齐原片转场帧：量帧差找转场（峰值那一帧），出错就用看图认出来的时间 */
-export async function snapLooks(S, ctx, looks, sourceKey) {
-  if (!looks?.detected || !looks.changes?.length || !sourceKey) return looks;
+export async function snapLooks(S, ctx, looks, sourceKey, srcFile = null) {
+  if (!looks?.detected || !looks.changes?.length || !(sourceKey || srcFile)) return looks;
   const dir = S.tmpDir('cuts');
   try {
-    const src = await S.localCopy(sourceKey, dir);
+    const src = srcFile || await S.localCopy(sourceKey, dir);
     const r = await detectCuts(src, { out: join(dir, 'cuts.gray') });
     const { looks: out, snapped } = snapLooksToCuts(looks, r.cuts.map((c) => c.t));
     if (snapped) ctx.log(`换装点按原片的转场帧校准了 ${snapped} 处：${out.changes.map((c) => `${c.at.toFixed(2)}s`).join('、')}`);
@@ -77,11 +254,11 @@ export async function snapLooks(S, ctx, looks, sourceKey) {
 }
 
 /** 句子边界按声音停顿校准（出错就用 ASR 原来的时间） */
-export async function calibrateBySilence(S, ctx, sentences, sourceKey) {
-  if (!Array.isArray(sentences) || sentences.length < 2 || !sourceKey || S.cfg.providerMode === 'mock') return sentences;
+export async function calibrateBySilence(S, ctx, sentences, sourceKey, srcFile = null) {
+  if (!Array.isArray(sentences) || sentences.length < 2 || !(sourceKey || srcFile) || S.cfg.providerMode === 'mock') return sentences;
   const dir = S.tmpDir('asrcal');
   try {
-    const src = await S.localCopy(sourceKey, dir);
+    const src = srcFile || await S.localCopy(sourceKey, dir);
     const env = await audioEnvelope(src, { out: join(dir, 'env.pcm') });
     const out = calibrateSentences(sentences, env);
     const moved = out.filter((x, i) => Math.abs(Number(x.end) - Number(sentences[i].end)) > 0.15);
@@ -221,7 +398,7 @@ export function normalizeStructure(structure, total) {
  * 返回 { key } 或 { key: null, fallback }；任何一项检查做不了都当不过关，回退节奏相近的音乐。
  * deps 只为测试注入桩（默认用 @lj/media 的 probe / meanVolume）。
  */
-export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences }, deps = { probe, meanVolume }) {
+export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences, srcFile = null, gate = null }, deps = { probe, meanVolume }) {
   const sep = S.providers.audioSep;
   if (!meta.hasAudio) return { key: null, fallback: '原片没有声音' };
   if (!sep?.enabled) {
@@ -230,7 +407,10 @@ export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences },
   }
   const dir = S.tmpDir('sep');
   try {
-    const src = await S.localCopy(manifest.sourceKey, dir);
+    // 2026-12-22（取消）：主链路已终态失败 / 被取消时，分轨和后面的转写都不再起头（抛 CancelledError 不落检查点，不污染断点）
+    gate?.check?.();
+    const src = srcFile || await S.localCopy(manifest.sourceKey, dir);
+    gate?.check?.();
     const r = await sep.separate({ file: src, url: S.cfg.providerMode === 'mock' ? '' : await S.modelUrl(manifest.sourceKey), out: `${dir}/bgm.m4a`, durationSec: meta.duration });
     if (!r?.file) return { key: null, fallback: '分轨失败' };
     S.recordCost(ctx, r.cost, { kind: 'audio', note: '分离原片背景音乐', label: '看原视频' });
@@ -241,11 +421,13 @@ export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences },
     const meanDb = await deps.meanVolume(r.file).catch(() => null);
     // 对伴奏做一次转文字：认出原口播就说明人声没分干净（花费按「看原视频」计）
     let residueText = '';
+    gate?.check?.();
     try {
       const tr = await S.providers.asr.transcribe({ url: S.cfg.providerMode === 'mock' ? '' : await S.modelUrl(checkKey), durationSec: meta.duration, meta: { purpose: 'bgmCheck', durationSec: meta.duration } });
       S.recordCost(ctx, tr.cost, { kind: 'asr', note: '检查伴奏里有没有残留人声', label: '看原视频' });
       residueText = (tr.sentences || []).map((x) => x.text).join(' ');
     } catch (e) {
+      if (e?.code === ERR.CANCELLED) throw e;
       // 检查做不了就不敢用（P3 红线：不能把原口播叠进成片）
       ctx.warn(`伴奏检查没做成，成片改用节奏相近的音乐：${e.message}`);
       return { key: null, fallback: '检查没完成' };
@@ -260,15 +442,59 @@ export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences },
     await S.putFile(key, r.file);
     return { key };
   } catch (e) {
+    if (e?.code === ERR.CANCELLED) throw e;
+    // 2026-12-22（取消）：主链路已终态失败 / 取消时，在途分轨因共享临时目录被清理等失败不能落成「分轨失败」的 done 检查点
+    if (gate?.isAborted?.()) throw new CancelledError();
     ctx.warn(`原片背景音乐没分出来，改用节奏相近的音乐：${e.message}`);
     return { key: null, fallback: '分轨失败' };
   } finally { S.rmTmp(dir); }
+}
+
+/**
+ * 同一次「看原视频」里共享的原片本地副本（2026-12-22）：分轨 / 记字 / 切段 / 文字时间 / 穿搭 / 标点都要读同一份原片，
+ * 原来每步各自 S.localCopy 下载一遍（30~100MB 的原片重复 6~8 次，而且还是并发地重复拉）。
+ * 这里按存储 key 记住第一次下载的 promise：并发的和后续的调用共用同一份只读副本（没有任何步骤会改写它），
+ * 任务结束（含出错）统一删除临时目录。
+ */
+export function makeSharedSource(S) {
+  const dir = S.tmpDir('src');
+  const memo = new Map();
+  return {
+    dir,
+    get(key) {
+      if (!key) return Promise.reject(new Error('缺少原片存储路径'));
+      let p = memo.get(key);
+      if (!p) {
+        p = Promise.resolve().then(() => S.localCopy(key, dir));
+        memo.set(key, p);
+        p.catch(() => memo.delete(key)); // 下载失败不缓存，下次还能重试
+      }
+      return p;
+    },
+    async getOrNull(key) { return key ? this.get(key) : null; },
+    cleanup() { try { S.rmTmp(dir); } catch (_) {} },
+  };
 }
 
 export function analyzeHandler(S) {
   return {
     concurrency: 3,
     async run(ctx) {
+      const shared = makeSharedSource(S);
+      // 2026-12-22（取消）：主链路终态失败 / 被取消时置位取消闸门，让后台的 bgm / overlays 提前收手（见 makeAbortGate）
+      const gate = makeAbortGate(ctx);
+      try { return await runAnalyze(S, ctx, shared, gate); }
+      catch (e) {
+        if (isTerminalError(e)) gate.stop(e?.code || e?.message || '');
+        throw e;
+      } finally { shared.cleanup(); }
+    },
+  };
+}
+
+async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
+      // 2026-12-22 提速（B2）：本次「看原视频」的帧 dataURL 复用缓存（逐镜头看图放进来的，风格锚直接取）
+      const frameCache = makeFrameCache();
       const p = S.project(ctx.payload.projectId);
       const bm = S.db.get('SELECT * FROM benchmarks WHERE id=? AND project_id=?', ctx.payload.benchmarkId, p.id);
       if (!bm) throw new NonRetryableError(ERR.BAD_INPUT, '对标不存在');
@@ -280,15 +506,22 @@ export function analyzeHandler(S) {
       // 1. 下载 + 本地处理 + 上传（客户端；手动上传的文件在服务端处理）
       const manifest = await ctx.step('prep', async () => {
         // M5：确认页的「存原视频」/ 后台预取还在跑（同一条对标）→ 等它存好再用，不让客户端再下一次；它失败了 / 等太久才回退
+        // 2026-12-21：原来这里最多干等 20 分钟。线上频发「处理很慢」大多就卡在这一段 ——
+        // 预取那边一旦慢/卡住，这边就每 5 秒看一眼、一直等到 20 分钟才肯自己下。
+        // 现在只等一小会儿（默认 90 秒，可配 ANALYZE_WAIT_SAVED_SEC）：等不到就取消那次预取、当场自己下。
         const waiting = [];
         const fj = S.flow.activeBenchmark?.(p.id, ['fetch_source', 'prefetch_benchmark'], bm.id);
         if (fj) waiting.push(fj);
         if (waiting.length) {
           const latest = j(S.db.get('SELECT item FROM benchmarks WHERE id=?', bm.id)?.item, {}) || {};
           const oldest = Math.min(...waiting.map((x) => x.created_at || now()));
-          const tooLong = now() - oldest > 20 * 60e3;
-          if (!latest.saved?.key && !latest.saved?.failed && !tooLong) ctx.yield(S.cfg.providerMode === 'mock' ? 300 : 5000, '等原视频存好');
-          if (!latest.saved?.key) for (const w of waiting) { try { S.queue.cancel(w.id); } catch (_) {} } // 要回退客户端/自己下载了，取原片那次不用再重试
+          const waitMax = Math.max(0, Number(S.cfg.analyze?.waitSavedSec ?? 90)) * 1000;
+          const tooLong = now() - oldest > waitMax;
+          if (!latest.saved?.key && !latest.saved?.failed && !tooLong) ctx.yield(S.cfg.providerMode === 'mock' ? 300 : 3000, '等原视频存好');
+          if (!latest.saved?.key) {
+            for (const w of waiting) { try { S.queue.cancel(w.id); } catch (_) {} } // 要回退客户端/自己下载了，取原片那次不用再重试
+            if (tooLong) ctx.warn(`原视频存得有点久，不再等了，这里自己下`);
+          }
           Object.assign(item, latest);
         }
         // 红狐主通道：还没存好原视频就先在服务端拿无水印原片转存，然后走下面的服务端处理（不用客户端下载）
@@ -307,14 +540,19 @@ export function analyzeHandler(S) {
           const { prepVideo, uploadPrep } = await import('../../../client/src/agent/prep.js');
           const dir = S.tmpDir('prep');
           try {
-            const src = await S.localCopy(item.sourceKey || item.saved.key, dir);
+            const src = await shared.get(item.sourceKey || item.saved.key);
             const prep = await prepVideo(src, { workDir: dir, onProgress: (x) => ctx.progress(0.1, x.text) });
             return await uploadPrep(prep, { source: src, prefix, upload: (k, buf) => S.storage.put(k, buf) });
           } finally { S.rmTmp(dir); }
         }
+        // 2026-12-21：客户端下载这条兜底路原来给 20 分钟，现在默认 10 分钟（可配）。
+        // 不在线时不要在这里提前判死：bridge.call 自己会先等 offlineGraceMs（60 秒，客户端短暂掉线/重连能续上），
+        // 等不到才抛可重试的 AGENT_OFFLINE（任务进重试队列，用户打开客户端后还能接上）。2026-12-22 审查修正：
+        // 之前这里直接抛 NonRetryableError(PROVIDER_ERROR)，既绕过了宽限，也把错误码换成前端认不出的，已去掉。
         ctx.progress(0.05, '你的电脑正在下载对标视频（用你已登录的抖音会话）');
+        const clientTimeout = Math.max(60, Number(S.cfg.analyze?.clientPrepSec ?? 600)) * 1000;
         const m = await S.bridge.call(p.account_id, 'media.downloadAndPrep', { platform: item.platform || 'douyin', item, prefix },
-          { jobId: ctx.job.id, timeoutMs: 20 * 60e3, offlineGraceMs: 60000, idempotencyKey: `${ctx.job.id}:prep`, onProgress: (x) => x?.text && ctx.progress(0.1 + 0.2 * (x.ratio || 0), x.text) });
+          { jobId: ctx.job.id, timeoutMs: clientTimeout, offlineGraceMs: 60000, idempotencyKey: `${ctx.job.id}:prep`, onProgress: (x) => x?.text && ctx.progress(0.1 + 0.2 * (x.ratio || 0), x.text) });
         // 客户端回来的每个存储路径都必须在本作品目录下（不能指到别人的文件）；item 里不收 sourceKey / saved
         const own = S.keyPrefix(p.account_id, p.id);
         const keys = [m?.sourceKey, m?.coverKey, ...(m?.shots || []).flatMap((x) => Object.values(x?.keyframes || {})), ...(m?.segments || []).map((x) => x?.clipKey)].filter((k) => k != null);
@@ -337,78 +575,156 @@ export function analyzeHandler(S) {
         return r.sentences;
       });
       // 2.0.1 句子边界按声音里的停顿校准（D95）：ASR 的句子时间常常偏晚一截，按它切段会把下一句的开头带进参考视频
-      const sentences = await ctx.step('asr_cal', () => calibrateBySilence(S, ctx, sentences0, manifest.sourceKey));
+      const sentences = await ctx.step('asr_cal', async () => calibrateBySilence(S, ctx, sentences0, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
       ctx.log(`识别到 ${sentences.length} 句口播：${sentences.map((s) => s.text).join(' / ').slice(0, 80)}`);
       // 2.1 到底有没有人说话（只有背景音乐的视频也会被 ASR 糊出一句）：先按规则判一次，AI 拆解后再复核
       const speechDet = speechVerdict(sentences, meta.duration, { hasAudio: meta.hasAudio });
       ctx.log(`口播判断：${speechDet.present ? '有口播' : '没有口播'}（${speechDet.reason}）`);
 
+      // 4.4 口播长度适配（2026-12-17）：客户 @文案 了自己的口播稿 → 按 5 字/秒估多长；
+      //     比原片短很多就按句截取原片前段，只分段、只生成这一段（截点之后不看、不切、不花钱）；
+      //     比原片长就原片全长照做，多出来的等配音好了从最后一段尾帧续拍。
+      // 2026-12-22 提速：timeline 只依赖 ASR 句子和切镜时间，提前到这里算 —— 后面的「记原片文字位置」要用 useLen，
+      // 而它和看图 / 拆解毫无关系，可以现在就起头，和后面所有步骤并行（见下面的 overlaysJob）。
+      const timeline = analysisTimeline(S, S.project(p.id), { total: meta.duration, sentences, shots: manifest.shots });
+      const useLen = timeline?.mode === 'cut' ? timeline.cutAt : meta.duration;
+      if (timeline) ctx.log(`口播稿 ${timeline.chars} 字，约 ${timeline.estSec.toFixed(1)} 秒；原片 ${meta.duration.toFixed(1)} 秒 → ${timeline.mode === 'cut' ? `只用原片前 ${timeline.cutAt.toFixed(1)} 秒` : timeline.mode === 'extend' ? `片尾续拍约 ${timeline.extendSec.toFixed(1)} 秒` : '原片全长'}`);
+
       // 2.5 原片背景音乐（2026-12-08 拍板 P3）：分离出来、检查过关才用；否则成片用节奏相近的可商用音乐。
       // 任何情况下都不会把原片音轨整段当背景音乐（只有分轨出来的伴奏、且过了检查才会被用）。
-      const bgmStep = await ctx.step('bgm', () => { S.precheck(p, 0.1, '看原视频'); return separateBgm(S, ctx, { manifest, meta, prefix, sentences }); });
-      // 兼容旧版（这里以前存的是 key 字符串；排队中的老任务恢复时可能是字符串）
-      const bgm = typeof bgmStep === 'string' ? { key: bgmStep } : (bgmStep || { key: null });
-      const bgmKey = bgm.key || null;
+      // 2026-12-21 提速：分轨结果只有「合成成片」时才用得到，写文案 / 配音 / 分段都不需要它，
+      // 所以不再让它挡住主链路 —— 在这里先起个头，和后面的看图同时跑，拼分镜之前再收结果。
+      // 实测这一步平均 81 秒、最慢 122 秒，是原来最长的一步，现在基本被后面的看图时间盖住。
+      // 余额预检留在主链路同步做（钱要在花之前查，不能等看图花完了才发现不够）。
+      // 用 onceStep 而不是裸 ctx.step：主链路若在收结果前抛错，重试时复用同一次分轨，不重复扣费。
+      S.precheck(p, 0.1, '看原视频');
+      const bgmJob = onceStep(ctx, 'bgm', async () => separateBgm(S, ctx, { manifest, meta, prefix, sentences, srcFile: await shared.getOrNull(manifest.sourceKey), gate }));
+      bgmJob.catch(() => {}); // 先挂空 catch：万一后面某步先抛错，别让这个 promise 变成「未处理的 rejection」
 
-      // 3. 视觉逐镜头标注
-      const shots = [];
-      for (const sh of manifest.shots) {
-        ctx.progress(0.4 + 0.4 * (sh.index / manifest.shots.length), `正在看原视频 ${sh.index + 1}/${manifest.shots.length}`);
+      // 2.6 原片上的字和贴纸（D98，只有用客户口播稿、系统加字的作品才做）：每 0.5 秒一帧 OCR + 看图标类别，
+      //     只依赖原片和「这次用到第几秒」，不依赖看图 / 拆解结果。2026-12-22 提速：原来排在所有步骤的最后串行跑，
+      //     动辄好几分钟（往往比前面加起来还长）；现在和分轨一样先起头，与看图 / 风格锚 / 穿搭 / 拆解同时跑，拼分镜前再收。
+      //     用 onceStep 防止主链路在后面抛错、任务重试时再跑一遍（重复扣 OCR 的钱）。
+      let overlaysJob = null;
+      if (timeline && S.cfg.video?.speechTextMode !== 'model') {
+        S.patchSettings(p.id, { textMode: 'plan' });
+        overlaysJob = onceStep(ctx, 'overlays', async () => {
+          const dir = S.tmpDir('overlays');
+          try {
+            gate.check();
+            // 2026-12-22（取消）：recordOverlays 在 text-plan.js 不归这里改；先传一个可选的 aborted 回调（等那边接入），
+            // 同时在本地给 S 套一层「取消后不再发新 LLM 请求」的保护（Object.create 继承，不复制 S）。在途请求打断不了，
+            // 但后续批次 / OCR 帧会在发出前就被拦下，不再花钱。aborted 后抛 CancelledError（不让半成品落成 done 检查点）。
+            const sGuard = Object.create(S);
+            sGuard.llm = (c, promptId, params, opts) => { gate.check(); return S.llm(c, promptId, params, opts); };
+            const res = await recordOverlays(sGuard, ctx, { src: await shared.get(manifest.sourceKey), end: useLen, dir, aborted: gate.isAborted });
+            if (gate.isAborted()) throw new CancelledError();
+            return res;
+          }
+          catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; ctx.warn(`原片上的字没精确记下来，按大概的位置擦字：${e.message}`); if (gate.isAborted()) throw new CancelledError(); return null; }
+          finally { S.rmTmp(dir); }
+        });
+        overlaysJob.catch(() => {}); // 先挂空 catch，等真正要结果时再 await（错误在那里抛）
+      }
+
+      // 3. 视觉逐镜头标注（2026-12-21 提速：原来 for 循环一个镜头一个 await，镜头多的片子线性变慢）
+      ctx.progress(0.4, '正在看原视频');
+      const shots = await mapLimit(manifest.shots, Math.max(1, Math.min(6, S.cfg.vision?.shotConcurrency ?? 3)), async (sh) => {
+        gate.check(); // 2026-12-22（取消）：排队中的镜头被取消时不再起新镜头；检查点命中的镜头也照样检查（ctx.step 命中缓存时不查取消）
         const framesSent = pickShotFrames(sh, S.cfg.vision.shotFrames);
+        // 2026-12-22 提速（B1）：长镜头（超过 longShotSec）在镜头内均匀补抽若干帧（上限 longShotExtraFrames），
+        // 只送首/中/尾三帧容易漏中间内容；短镜头、或用户显式 SHOT_VISION_FRAMES=1/2 时行为不变。补帧标签「补帧(extraN)」。
+        const autoFrames = !['1', '2'].includes(String(S.cfg.vision.shotFrames || 'auto'));
+        const extras = autoFrames ? planShotExtraFrames(sh, framesSent, { longShotSec: S.cfg.vision?.longShotSec ?? 4, maxExtra: S.cfg.vision?.longShotExtraFrames ?? 2 }) : [];
         const vision = await ctx.step(`vision:${sh.index}`, async () => {
           const dir = S.tmpDir('kf');
           try {
-            const imgs = [];
-            for (const k of framesSent) imgs.push({ url: await S.dataUrlOfKey(sh.keyframes[k], dir), label: FRAME_LABEL[k] });
+            // 长镜头的补帧从原视频抽（每帧唯一文件名 extra_${j}.jpg，并行安全）
+            if (extras.length) {
+              const src = await shared.get(manifest.sourceKey);
+              await Promise.all(extras.map(async (x, j) => { x.file = await extractFrame(src, x.t, join(dir, `extra_${j + 1}.jpg`)); }));
+            }
+            const fracOf = (k) => k === 'first' ? 0 : k === 'mid' ? 0.5 : k === 'last' ? 1 : ((extras.find((x) => x.key === k)?.t ?? sh.start) - sh.start) / Math.max(0.001, sh.end - sh.start);
+            const entries = [
+              ...framesSent.map((k) => ({ k, at: fracOf(k), load: () => frameUrl(S, frameCache, sh.keyframes[k], dir) })),
+              ...extras.map((x) => ({ k: x.key, at: fracOf(x.key), load: async () => toDataUrl(x.file) })),
+            ].sort((a, b) => a.at - b.at || (FRAME_LABEL[a.k] ? 0 : 1) - (FRAME_LABEL[b.k] ? 0 : 1));
+            const sentKeys = entries.map((e) => e.k);
+            const framesLoaded = await Promise.all(entries.map(async (e) => ({ url: await e.load(), label: frameLabel(e.k) })));
             const speech = speechIn(sh, sentences);
-            const out = await S.llm(ctx, 'shotVision', { shot: sh, speech, productHint: p.product?.name || p.brief || '', frameLabels: framesSent.map((k) => FRAME_LABEL[k]) }, { vision: true, images: imgs, meta: { hasFace: sh.index % 2 === 0, hasProduct: true, framesSent } });
-            return { ...out, framesSent };
+            gate.check();
+            const out = await S.llm(ctx, 'shotVision', { shot: sh, speech, productHint: p.product?.name || p.brief || '', frameLabels: framesLoaded.map((x) => x.label) }, { vision: true, images: framesLoaded, meta: { hasFace: sh.index % 2 === 0, hasProduct: true, framesSent: sentKeys } });
+            // 模型若把文字标到补帧上，按时间就近归到 first/mid/last，保持 texts[].frames 契约
+            const clean = normalizeTextFrames(out, extras, sh);
+            return { ...clean, framesSent: sentKeys };
           } catch (e) {
-            if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP) throw e;
+            if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e;
             ctx.warn(`镜头 ${sh.index + 1} 没看清，先按默认处理：${e.message}`); return { shotType: '未知', faceVisible: true, productVisible: true, action: '', error: e.message, framesSent }; }
           finally { S.rmTmp(dir); }
         });
-        shots.push({ ...sh, speech: speechIn(sh, sentences), vision });
-      }
+        return { ...sh, speech: speechIn(sh, sentences), vision };
+      });
+      ctx.log(`看完了 ${shots.length} 个镜头`);
 
       // 3.2 标题/花字的实际出现时间（2026-12-17）：三帧推算的时间在长镜头里会长出好几十秒，这里用代码量一遍（不花钱）
-      const spans = await ctx.step('textTiming', () => measureTextSpans(S, ctx, { sourceKey: manifest.sourceKey, shots }));
-      for (const [id, sp] of Object.entries(spans || {})) {
-        const [si, k] = id.slice(1).split('_').map(Number);
-        const vt = shots.find((x) => x.index === si)?.vision?.texts?.[k];
-        if (vt) vt.span = sp;
-      }
-
       // 3.5 全片风格锚（P7）：均匀抽几帧看整体气质、剪辑节奏和文字排版习惯，给全片一套统一的样式
+      // 3.6 看穿搭（2026-12-17）：变装视频原片有好几套衣服，要先分清「每套出现在哪」，后面才能让客户逐套指定穿哪件。
+      //     先用免费规则判断像不像换装，像才花一次看图的钱；出错只记一句，不挡看原视频。
+      // 2026-12-21：风格锚和穿搭互不依赖，一起发出去等。
+      // 2026-12-22：文字出现时间（本地 ffmpeg 量，不花钱）也只依赖看过的镜头，原来在风格锚 / 穿搭之前串行等完，
+      //            现在三步一起发出去，省掉一整段等待。
       ctx.progress(0.86, '正在看原视频');
-      const styleData = await ctx.step('style', async () => {
+      const spansP = ctx.step('textTiming', async () => measureTextSpans(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate }));
+      // 2026-12-22 审查修正：style 的提示词要用「量出来的文字出现时间」，所以先等 span 写回 shots 再让 style 取 collectTexts；
+      // 用 spansApplied 当闸门，style 的图片下载仍与 textTiming / looks 并行，只是 LLM 调用前等一下。
+      const spansApplied = spansP.then((sp) => {
+        for (const [id, sp1] of Object.entries(sp || {})) {
+          const [si, k] = id.slice(1).split('_').map(Number);
+          const vt = shots.find((x) => x.index === si)?.vision?.texts?.[k];
+          if (vt) vt.span = sp1;
+        }
+        return sp;
+      });
+      const styleData = ctx.step('style', async () => {
         const allShots = manifest.shots || [];
-        const frames = allShots.map((sh) => ({ shot: sh, key: sh.keyframes?.mid || sh.keyframes?.first })).filter((x) => x.key);
+        // 2026-12-22 提速（B2）：风格锚只要有图就行——优先选逐镜头看图时已经放进复用缓存的帧（省一次下载 / 缩放），
+        // 缓存里没有（比如镜头步骤是上次断点直接返回的）再按原来的 mid → first 取。
+        const pickKey = (sh) => {
+          const kf = sh?.keyframes || {};
+          for (const k of ['mid', 'first', 'last']) if (kf[k] && frameCache.has(kf[k])) return kf[k];
+          return kf.mid || kf.first;
+        };
+        const frames = allShots.map((sh) => ({ shot: sh, key: pickKey(sh) })).filter((x) => x.key);
+        // 风格锚看的是全片共同特征（色调/气质/排版习惯），不是逐帧内容：很短的片子（≤6 秒）统一抽 3 帧就够；
+        // 更长的保持 cfg.vision.styleFrames 可配（默认 6，夹 3~10）。
         const want = Math.max(3, Math.min(10, S.cfg.vision.styleFrames || 6));
-        const n = Math.min(want, frames.length);
+        const effWant = meta.duration <= 6 ? Math.min(want, 3) : want;
+        const n = Math.min(effWant, frames.length);
         const picked = [];
         for (let i = 0; i < n; i++) picked.push(frames[n === 1 ? 0 : Math.round((i * (frames.length - 1)) / (n - 1))]);
         const uniq = picked.filter((x, i) => picked.findIndex((y) => y.key === x.key) === i);
         if (!uniq.length) return null;
         const dir = S.tmpDir('style');
         try {
-          const images = [];
-          for (const x of uniq) images.push({ url: await S.dataUrlOfKey(x.key, dir), label: `${x.shot.start.toFixed(1)}s` });
+          // allSettled：任一张图失败也要等其余下载/缩放结束，否则 finally 里的 rmTmp 会和其他在写的进程抢目录
+          const settled = await Promise.allSettled(uniq.map(async (x) => ({ url: await frameUrl(S, frameCache, x.key, dir), label: `${x.shot.start.toFixed(1)}s` })));
+          const bad = settled.find((r) => r.status === 'rejected');
+          if (bad) throw bad.reason;
+          const images = settled.map((r) => r.value);
+          await spansApplied; // 等文字出现时间写回（出错也只是退回按帧推算，不挡风格锚）
+          ctx.checkCancel?.();
           const avgShotSec = allShots.reduce((s, x) => s + x.duration, 0) / Math.max(1, allShots.length);
           return await S.llm(ctx, 'styleAnchor', { shotCount: allShots.length, avgShotSec, durationSec: meta.duration, texts: collectTexts(shots), frameTimes: uniq.map((x) => x.shot.start) }, { vision: true, images, label: '看原视频' });
         } catch (e) {
-          if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP) throw e;
+          if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e;
           ctx.warn(`整体气质没看出来，先用统一的默认样式：${e.message}`);
           return null;
         } finally { S.rmTmp(dir); }
       });
-
-      // 3.6 看穿搭（2026-12-17）：变装视频原片有好几套衣服，要先分清「每套出现在哪」，后面才能让客户逐套指定穿哪件。
-      //     先用免费规则判断像不像换装，像才花一次看图的钱；出错只记一句，不挡看原视频。
-      ctx.progress(0.88, '正在看原视频');
-      const looks0 = await ctx.step('looks', () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix }));
+      const looks0 = ctx.step('looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: p.settings?.videoType || '' }));
+      const [spans, styleRes, looksRes] = await Promise.all([spansApplied, styleData, looks0]);
       // 换装点对齐到原片真实的转场帧（不花钱，ffmpeg 量帧差）：整条生成时模型照提示词里的时间换装，时间要准到帧
-      let looks = await ctx.step('looks_snap', () => snapLooks(S, ctx, looks0, manifest.sourceKey));
+      let looks = await ctx.step('looks_snap', async () => snapLooks(S, ctx, looksRes, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
       // 卡点变装（换得多、每套很短）：整条一次交给视频模型生成，不切段（2026-12-18 D94）
       const outfitWhole = !timeline0(S, p) && isBeatOutfit(looks, meta.duration, { enabled: S.cfg.video?.outfitWhole !== false });
       if (!outfitWhole && timeline0(S, p) && looks?.detected) { ctx.log('用你自己的口播稿：按口播做，不按换装分段'); looks = { ...looks, detected: false }; }
@@ -423,12 +739,6 @@ export function analyzeHandler(S) {
       // 4.5 按 AI 认定的段落边界切生成段（这是分段真正该发生的地方）
       // 旧顺序是「先按 5 秒机械切段 → 再让 AI 看」，单镜头视频会被均分成一堆一模一样的小段，
       // 每段拿到的画面和编辑指令都重复。正确顺序是「AI 先看懂全文 → 由内容决定边界 → 再切物理片段」。
-      // 4.4 口播长度适配（2026-12-17）：客户 @文案 了自己的口播稿 → 按 5 字/秒估多长；
-      //     比原片短很多就按句截取原片前段，只分段、只生成这一段（截点之后不看、不切、不花钱）；
-      //     比原片长就原片全长照做，多出来的等配音好了从最后一段尾帧续拍。
-      const timeline = analysisTimeline(S, S.project(p.id), { total: meta.duration, sentences, shots: manifest.shots });
-      const useLen = timeline?.mode === 'cut' ? timeline.cutAt : meta.duration;
-      if (timeline) ctx.log(`口播稿 ${timeline.chars} 字，约 ${timeline.estSec.toFixed(1)} 秒；原片 ${meta.duration.toFixed(1)} 秒 → ${timeline.mode === 'cut' ? `只用原片前 ${timeline.cutAt.toFixed(1)} 秒` : timeline.mode === 'extend' ? `片尾续拍约 ${timeline.extendSec.toFixed(1)} 秒` : '原片全长'}`);
       const segments = await ctx.step('semantic', async () => {
         const inRange = (x) => x.start < useLen - 0.05;
         const clip = (x) => ({ ...x, end: Math.min(x.end, useLen), duration: Math.min(x.end, useLen) - x.start });
@@ -443,7 +753,7 @@ export function analyzeHandler(S) {
         const speech0 = timeline ? { present: true } : combineSpeech(speechDet, analysis?.narration);
         if (!outfitWhole && speech0.present && sentUse.length > 1 && plan.length > 1) {
           const before = plan.map((x) => `${x.start.toFixed(1)}-${x.end.toFixed(1)}`).join(' ');
-          plan = snapSegmentsToSentences(plan, sentUse, { minSec: S.cfg.video?.minGenSec ?? 2, total: useLen });
+          plan = snapSegmentsToSentences(plan, sentUse, { minSec: S.cfg.video?.minGenSec ?? 2, total: useLen, hardCuts });
           const after = plan.map((x) => `${x.start.toFixed(1)}-${x.end.toFixed(1)}`).join(' ');
           if (after !== before) ctx.log(`口播：分段边界挪到句子说完的地方（${before} → ${after}）`);
         }
@@ -473,28 +783,42 @@ export function analyzeHandler(S) {
         // 旧任务里预制的那几段边界也和现在不同，直接复用会拿错画面。
         const dir = S.tmpDir('semseg');
         try {
-          const src = await S.localCopy(manifest.sourceKey, dir);
-          const out = [];
-          for (const [i, s] of plan.entries()) {
+          const src = await shared.get(manifest.sourceKey);
+          // 2026-12-22 提速：切段（ffmpeg 重编码 + 上传）原来逐段串行，段多时线性变慢；改成限并发，结果仍按 plan 顺序。
+          const cutLimit = Math.max(1, Math.min(4, S.cfg.segment?.cutConcurrency ?? 3));
+          const cut = await mapLimit(plan, cutLimit, async (s, i) => {
+            gate.check(); // 2026-12-22（取消）：已取消 / 主链路终态失败时不再起新的切段
             ctx.progress(0.9 + 0.08 * (i / plan.length), `按内容切第 ${i + 1}/${plan.length} 段`);
-            const file = join(dir, `sem_${String(i).padStart(2, '0')}.mp4`);
-            let clipKey = null;
-            try {
-              // 短于生成下限的段（卡点变装每套约 0.5 秒）：以这一段为中心从原片多取一截当参考，生成后只留这一段自己的时间
-              const win = refWindow(s, useLen, S.cfg.video?.minGenSec ?? 2);
-              if (win) { s.refStart = win.start; s.refEnd = win.end; }
-              await cutSegment(src, win ? win.start : s.start, win ? win.end : s.end, file);
-              clipKey = `${prefix}/segments/sem_${String(i).padStart(2, '0')}.mp4`;
-              await S.putFile(clipKey, file);
-            } catch (e) {
-              // 切不出来就退回「覆盖这段时间的预制片段」里最长的一条，至少保证这段有画面可用
-              const fallback = (manifest.segments || [])
-                .filter((m) => m.end > s.start && m.start < s.end)
-                .sort((a, b) => (Math.min(b.end, s.end) - Math.max(b.start, s.start)) - (Math.min(a.end, s.end) - Math.max(a.start, s.start)))[0];
-              clipKey = fallback?.clipKey || null;
-              ctx.warn(`第 ${i + 1} 段切片失败：${e.message}`);
-            }
-            if (!clipKey) { ctx.warn(`第 ${i + 1} 段（${s.start.toFixed(1)}-${s.end.toFixed(1)}s）没切出可用画面，跳过这一段`); continue; }
+            // 短于生成下限的段（卡点变装每套约 0.5 秒）：以这一段为中心从原片多取一截当参考，生成后只留这一段自己的时间
+            const win = refWindow(s, useLen, S.cfg.video?.minGenSec ?? 2);
+            if (win) { s.refStart = win.start; s.refEnd = win.end; }
+            // 2026-12-22（A7 更细断点）：原来全部段挤在 semantic 一个检查点里，中途取消 / 出错重试要重切所有段（重编码 + 重传）；
+            // 现在每段一个检查点（key 带段序号、边界、参考窗，分段边界若变了不会误用旧片段），切好的直接复用，幂等、不重复花费。
+            const segStep = `cut:${i}:${Number(s.start).toFixed(2)}-${Number(s.end).toFixed(2)}${win ? `:r${win.start.toFixed(2)}-${win.end.toFixed(2)}` : ''}`;
+            const clipKey = await ctx.step(segStep, async () => {
+              const file = join(dir, `sem_${String(i).padStart(2, '0')}.mp4`);
+              try {
+                await cutSegment(src, win ? win.start : s.start, win ? win.end : s.end, file);
+                const k = `${prefix}/segments/sem_${String(i).padStart(2, '0')}.mp4`;
+                await S.putFile(k, file);
+                return k;
+              } catch (e) {
+                if (e?.code === ERR.CANCELLED) throw e;
+                // 切不出来就退回「覆盖这段时间的预制片段」里最长的一条，至少保证这段有画面可用
+                const fallback = (manifest.segments || [])
+                  .filter((m) => m.end > s.start && m.start < s.end)
+                  .sort((a, b) => (Math.min(b.end, s.end) - Math.max(b.start, s.start)) - (Math.min(a.end, s.end) - Math.max(a.start, s.start)))[0];
+                ctx.warn(`第 ${i + 1} 段切片失败：${e.message}`);
+                return fallback?.clipKey || null;
+              }
+            });
+            if (!clipKey) { ctx.warn(`第 ${i + 1} 段（${s.start.toFixed(1)}-${s.end.toFixed(1)}s）没切出可用画面，跳过这一段`); return null; }
+            return { s, clipKey };
+          });
+          const out = [];
+          for (const r of cut) {
+            if (!r) continue;
+            const { s, clipKey } = r;
             out.push({
               // idx 必须按输出顺序重排：跳过的段不能留空洞，否则 UNIQUE(project_id, idx) 之外的 idx 连续性问题会传到逐段生成
               index: out.length,
@@ -516,22 +840,22 @@ export function analyzeHandler(S) {
       if (!segments.length) throw new NonRetryableError(ERR.PROVIDER_ERROR, '这条视频没能切出可用的片段，请换一条对标试试');
 
       // D98（2026-12-20 用户定）：用自己口播稿的口播作品 → 生成无字版、字由系统照原片加。
-      // 先精确记下原片每条字幕 / 标题花字 / 产品标签 / 箭头 / 彩带的位置和时间：生成前按它擦字，合成时按它加字
+      // 原片每条字幕 / 标题花字 / 产品标签 / 箭头 / 彩带的位置和时间在 2.6 已经起头在后台记了，这里收结果：
+      // 生成前按它擦字，合成时按它加字。失败不挡流程（记不下就按大概位置擦）。
       let overlays = null;
-      if (timeline && !outfitWhole && S.cfg.video?.speechTextMode !== 'model') {
-        S.patchSettings(p.id, { textMode: 'plan' });
+      if (overlaysJob) {
         ctx.progress(0.985, '正在记下原片上每条字的位置');
-        overlays = await ctx.step('overlays', async () => {
-          const dir = S.tmpDir('overlays');
-          try { return await recordOverlays(S, ctx, { src: await S.localCopy(manifest.sourceKey, dir), end: useLen, dir }); }
-          catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS) throw e; ctx.warn(`原片上的字没精确记下来，按大概的位置擦字：${e.message}`); return null; }
-          finally { S.rmTmp(dir); }
-        });
+        overlays = await overlaysJob;
       }
 
       // 5. 分镜（segments 已由上面的语义分段得到）
       // hasNarration=false 时下游（写文案 / 配音）一律不生成口播：客户选的是只有背景音乐的视频，就不能硬塞配音
       // 客户给了自己的口播稿：不管原片有没有人说话，都按「有口播」做（稿子要念出来）
+      // 分轨（2.5 起的那笔）到这里才收：它只影响成片用哪段伴奏，前面所有看图 / 分段都不用等它。
+      const bgmStep = await bgmJob;
+      // 兼容旧版（这里以前存的是 key 字符串；排队中的老任务恢复时可能是字符串）
+      const bgm = typeof bgmStep === 'string' ? { key: bgmStep } : (bgmStep || { key: null });
+      const bgmKey = bgm.key || null;
       const speech = timeline ? { present: true, reason: '用你自己的口播稿', by: 'custom' } : combineSpeech(speechDet, analysis?.narration);
       if (!speech.present && sentences.length) ctx.log(`按「没有口播」处理（${speech.reason}）：不写口播文案、不配音，成片只配背景音乐`);
       const storyboard = {
@@ -546,7 +870,7 @@ export function analyzeHandler(S) {
         ...(timeline ? { timeline } : {}),
         ...(overlays ? { overlays } : {}),
         // 全片统一的风格锚：画质/剪辑气质/文字样式；旧的 4 个词（色调/光线/构图/氛围）作兜底
-        styleAnchor: normalizeStyleAnchor(styleData, analysis?.styleAnchor),
+        styleAnchor: normalizeStyleAnchor(styleRes, analysis?.styleAnchor),
         createdAt: now(),
       };
       S.db.tx(() => {
@@ -560,36 +884,131 @@ export function analyzeHandler(S) {
       S.emit(p.account_id, { type: 'project', projectId: p.id, fields: ['storyboard'] });
       ctx.progress(1, '原视频看好了');
       return { shots: shots.length, segments: segments.length };
-    },
-  };
 }
 
 
 /** 量标题/花字的实际出现时间：返回 { 文字id: [开始秒, 结束秒] }；量不了的不返回（退回三帧推算） */
-async function measureTextSpans(S, ctx, { sourceKey, shots }) {
+async function measureTextSpans(S, ctx, { sourceKey, shots, srcFile = null, gate = null }) {
   const list = textsToMeasure(shots);
-  if (!list.length || !sourceKey) return {};
+  if (!list.length || !(sourceKey || srcFile)) return {};
   const dir = S.tmpDir('txtspan');
   const out = {};
   try {
-    const src = await S.localCopy(sourceKey, dir);
-    for (const t of list) {
+    const src = srcFile || await S.localCopy(sourceKey, dir);
+    // 2026-12-22（A3）：同镜头多条文字合批一次解码（sampleTextRegions）；失败自动退回逐条
+    const samples = await sampleTextRegions(src, list, dir, gate);
+    const got = await mapLimit(list, 3, async (t) => {
       try {
-        // 在整个镜头范围里量（最长 5 分钟），框四周各放大一点，容忍 AI 给的框不太准
-        const end = Math.min(t.shotEnd, t.shotStart + 300);
-        const box = { x: t.box.x - 0.02, y: t.box.y - 0.01, w: t.box.w + 0.04, h: t.box.h + 0.02 };
-        const smp = await regionSamples(src, { start: t.shotStart, end, box, step: 0.5, out: join(dir, `${t.id}.raw`) });
+        gate?.check?.();
+        const hit = samples.get(t.id);
+        if (hit?.err) throw hit.err;
+        // 整个镜头范围里量（最长 5 分钟），框四周各放大一点，容忍 AI 给的框不太准
+        const smp = hit?.smp || await regionSamples(src, textRegionOpt(t, dir));
         const run = textRunAround(smp, t.refT);
-        if (!run) continue;
+        if (!run) return null;
         const sp = [Math.max(t.shotStart, run[0]), Math.min(t.shotEnd, run[1])];
-        if (sp[1] - sp[0] < 0.3) continue;
-        out[t.id] = sp;
+        if (sp[1] - sp[0] < 0.3) return null;
         if (Math.abs(sp[0] - t.start) > 0.5 || Math.abs(sp[1] - t.end) > 0.5) ctx.log(`文字「${String(t.text || t.id).slice(0, 16)}」实际出现在 ${sp[0].toFixed(1)}~${sp[1].toFixed(1)} 秒（按抽帧推算是 ${t.start.toFixed(1)}~${t.end.toFixed(1)} 秒）`);
-      } catch (e) { ctx.warn(`文字 ${t.id} 的出现时间没量出来，按抽帧推算：${e.message}`); }
-    }
-  } catch (e) { ctx.warn(`文字出现时间没量出来，按抽帧推算：${e.message}`); }
+        return [t.id, sp];
+      } catch (e) {
+        if (e?.code === ERR.CANCELLED) throw e;
+        ctx.warn(`文字 ${t.id} 的出现时间没量出来，按抽帧推算：${e.message}`); return null;
+      }
+    });
+    for (const it of got) if (it) out[it[0]] = it[1];
+  } catch (e) {
+    if (e?.code === ERR.CANCELLED) throw e;
+    ctx.warn(`文字出现时间没量出来，按抽帧推算：${e.message}`);
+  }
   finally { S.rmTmp(dir); }
   return out;
+}
+
+/** 一条文字区域采样的参数（原来内联在 measureTextSpans 里；2026-12-22 抽出来给合批 / 逐条兜底共用） */
+function textRegionOpt(t, dir, name = t.id) {
+  const end = Math.min(t.shotEnd, t.shotStart + 300);
+  const box = { x: t.box.x - 0.02, y: t.box.y - 0.01, w: t.box.w + 0.04, h: t.box.h + 0.02 };
+  return { start: t.shotStart, end, box, step: 0.5, out: join(dir, `${name}.raw`) };
+}
+
+/**
+ * 按「同一时间窗（同一镜头）+ 同一个框」合并要采样的文字区域（2026-12-22，A3）。
+ * 同一镜头里的多条文字时间窗完全一样，可以一次解码；框一样的（AI 把一行字拆成几处）直接共用一份采样。
+ */
+export function groupTextRegions(list, dir = '.') {
+  const byShot = new Map();
+  for (const t of list) {
+    const o = textRegionOpt(t, dir);
+    const sk = `${o.start}|${o.end}`;
+    if (!byShot.has(sk)) byShot.set(sk, { start: o.start, end: o.end, step: o.step, regions: [], n: 0 });
+    const g = byShot.get(sk);
+    const boxKey = [o.box.x, o.box.y, o.box.w, o.box.h].map((v) => Number(v).toFixed(4)).join(',');
+    let r = g.regions.find((x) => x.boxKey === boxKey);
+    if (!r) { r = { boxKey, box: o.box, out: join(dir, `g${byShot.size}_r${g.n++}.raw`), ids: [] }; g.regions.push(r); }
+    r.ids.push(t.id);
+  }
+  return [...byShot.values()];
+}
+
+/**
+ * 一次解码量多条文字区域（2026-12-22，A3）：一条 ffmpeg 一次解码 + split 出 N 路 crop（和 regionSamples 同样从 start 起每 step 秒一帧），
+ * 同一镜头 N 条文字从 N 个进程降到 1 个。纯参数构造，好测。
+ */
+export function batchRegionSampleArgs(src, regions, { start = 0, end, step = 0.5, w = 48, h = 16 } = {}) {
+  const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+  const cropOf = (box) => {
+    const bx = { x: clamp01(box.x), y: clamp01(box.y), w: Math.max(0.02, Math.min(1 - clamp01(box.x), clamp01(box.w))), h: Math.max(0.02, Math.min(1 - clamp01(box.y), clamp01(box.h))) };
+    return `crop=trunc(iw*${bx.w.toFixed(4)}/2)*2:trunc(ih*${bx.h.toFixed(4)}/2)*2:trunc(iw*${bx.x.toFixed(4)}):trunc(ih*${bx.y.toFixed(4)})`;
+  };
+  const n = regions.length;
+  const parts = [`[0:v]fps=${(1 / step).toFixed(4)},split=${n}${regions.map((_, i) => `[s${i}]`).join('')}`];
+  regions.forEach((r, i) => parts.push(`[s${i}]${cropOf(r.box)},scale=${w}:${h}:flags=area,format=gray[o${i}]`));
+  const args = ['-ss', Math.max(0, start).toFixed(3), '-t', Math.max(step, end - start).toFixed(3), '-i', src, '-an', '-filter_complex', parts.join(';')];
+  regions.forEach((r, i) => args.push('-map', `[o${i}]`, '-f', 'rawvideo', r.out));
+  return args;
+}
+
+/** 合批采样执行：返回 Map(region.id -> { start, step, w, h, frames })；失败抛错由调用方逐条兜底 */
+export async function batchRegionSamples(src, regions, { start = 0, end, step = 0.5, w = 48, h = 16 } = {}) {
+  await ffmpeg(batchRegionSampleArgs(src, regions, { start, end, step, w, h }), { timeoutMs: 10 * 60e3 });
+  const out = new Map();
+  for (const r of regions) {
+    const buf = readFileSync(r.out);
+    const n = Math.floor(buf.length / (w * h));
+    out.set(r.id, { start, step, w, h, frames: Array.from({ length: n }, (_, i) => buf.subarray(i * w * h, (i + 1) * w * h)) });
+  }
+  return out;
+}
+
+/**
+ * 文字区域采样（2026-12-22，A3）：按镜头分组，同镜头多条文字合成一次 ffmpeg（batchRegionSamples），
+ * 只有一条就直接 regionSamples；合批失败（或其中任何一步出错）退回逐条 regionSamples —— 和原来完全一样的容错语义。
+ * 采样本身仍限并发 3 个进程，结果按文字 id 放进 Map（单条失败记 { err }，由逐条循环照旧告警跳过）。
+ */
+async function sampleTextRegions(src, list, dir, gate = null) {
+  const samples = new Map();
+  const groups = groupTextRegions(list, dir);
+  const optsOf = (g, r) => ({ start: g.start, end: g.end, box: r.box, step: g.step, out: r.out });
+  await mapLimit(groups, 3, async (g) => {
+    gate?.check?.();
+    try {
+      if (g.regions.length === 1) {
+        const r = g.regions[0];
+        const smp = await regionSamples(src, optsOf(g, r));
+        for (const id of r.ids) samples.set(id, { smp });
+        return;
+      }
+      const got = await batchRegionSamples(src, g.regions.map((r) => ({ ...optsOf(g, r), id: r.boxKey })), { start: g.start, end: g.end, step: g.step });
+      for (const r of g.regions) for (const id of r.ids) samples.set(id, { smp: got.get(r.boxKey) });
+    } catch (e) {
+      if (e?.code === ERR.CANCELLED) throw e;
+      for (const r of g.regions) {
+        try { const smp = await regionSamples(src, optsOf(g, r)); for (const id of r.ids) samples.set(id, { smp }); }
+        catch (e2) { for (const id of r.ids) samples.set(id, { err: e2 }); }
+      }
+    }
+  });
+  return samples;
 }
 
 

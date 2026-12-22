@@ -556,7 +556,9 @@ ${PRIORITY}
     model: 'OCR_MODEL',
     customerLabel: '看原视频',
     build() {
-      return { system: '你是 OCR。', user: '定位所有的文字行，并且以json格式返回旋转矩形([cx, cy, width, height], angle)的坐标结果。' };
+      // 2026-12-22：提示词改成明确要求「轴对齐框 0~1000」，和 parseOcr 的解析口径一致（原来写旋转矩形 [cx,cy,w,h]+angle，
+      // 模型照着输出时 parseOcr 会整帧判 null → 每帧重试 3 次还拿不到结果）。
+      return { system: '你是 OCR。', user: '定位画面里所有的文字行，逐行读出文字内容，并给出每行文字的轴对齐矩形框 [x0, y0, x1, y1]（左上、右下，按整张图宽高归一化到 0~1000 的整数）。只输出 JSON 数组，不要任何其他文字：{"text":"文字内容","bbox_2d":[x0,y0,x1,y1]}，例如 [{"text":"哈喽","bbox_2d":[150,822,850,868]}]。画面里没有文字就输出 []。' };
     },
   },
   productLocate: {

@@ -8,7 +8,7 @@ import { Button, Empty, Skeleton } from '../components/ui.jsx';
 import { Tabs } from '../components/kit.jsx';
 import { ago } from '../lib/format.js';
 
-const TONE = { done: 'ok', paused: 'gold', making: 'run', waiting: 'wait', expired: 'wait' };
+const TONE = { done: 'ok', paused: 'gold', failed: 'gold', making: 'run', waiting: 'wait', expired: 'wait' };
 
 function WorkRow({ w, onChanged }) {
   const { toast, toastError } = useApp();
@@ -16,6 +16,7 @@ function WorkRow({ w, onChanged }) {
   const k = w.status?.key;
   const [busy, setBusy] = useState(false);
   const open = () => nav(`/works/${w.id}`);
+  const failed = k === 'failed' || w.status?.failed === true;
   const pause = async () => { setBusy(true); try { await post(`/api/projects/${w.id}/pause`); toast({ kind: 'success', title: '已暂停这一条' }); onChanged?.(); } catch (e) { toastError(e); } finally { setBusy(false); } };
   const resume = async () => { setBusy(true); try { await post(`/api/projects/${w.id}/resume`); toast({ kind: 'success', title: '接着做' }); onChanged?.(); } catch (e) { toastError(e); } finally { setBusy(false); } };
   const again = async () => { try { const r = await post(`/api/projects/${w.id}/again`); nav(`/works/${r.projectId}`); } catch (e) { toastError(e); } };
@@ -38,8 +39,9 @@ function WorkRow({ w, onChanged }) {
         <div className="row wrap" style={{ gap: 8, marginTop: 8 }}>
           {w.status?.credits && <Button size="sm" variant="primary" onClick={() => nav('/credits')}>去充值</Button>}
           {k === 'making' && !w.status?.credits && <Button size="sm" variant="primary" onClick={open}>{w.status?.looks ? '去选产品' : '继续看进度'}</Button>}
-          {w.state === 'making' && !w.status?.credits && k !== 'paused' && <Button size="sm" loading={busy} icon={Pause} onClick={pause}>暂停这条</Button>}
-          {w.status?.key === 'paused' && !w.status?.credits && <Button size="sm" variant="primary" loading={busy} icon={Play} onClick={resume}>继续做</Button>}
+          {w.state === 'making' && !w.status?.credits && k !== 'paused' && !failed && <Button size="sm" loading={busy} icon={Pause} onClick={pause}>暂停这条</Button>}
+          {k === 'paused' && !failed && !w.status?.credits && <Button size="sm" variant="primary" loading={busy} icon={Play} onClick={resume}>继续做</Button>}
+          {failed && w.status?.retryable !== false && <Button size="sm" variant="primary" loading={busy} icon={RotateCcw} onClick={resume}>重试</Button>}
           {k === 'done' && w.state !== 'expired' && w.downloadUrl && <a className="btn sm primary" href={w.downloadUrl}><Download size={14} />下载</a>}
           {k === 'done' && w.title && <Button size="sm" icon={Copy} onClick={() => navigator.clipboard.writeText(w.title).then(() => toast({ kind: 'success', title: '标题已复制' }))}>复制标题</Button>}
           {(w.state === 'done' || w.state === 'expired') && <Button size="sm" icon={RotateCcw} onClick={again}>再做一条</Button>}
@@ -56,7 +58,7 @@ export default function Works() {
   const load = useCallback(() => get('/api/works').then((r) => setList(r.works || [])).catch(() => setList([])), []);
   useEffect(() => { load(); const t = setInterval(load, 8000); return () => clearInterval(t); }, [load]);
   const all = list || [];
-  const byKey = (k) => all.filter((w) => (k === 'paused' ? w.status?.key === 'paused' || w.status?.credits : w.status?.key === k));
+  const byKey = (k) => all.filter((w) => (k === 'paused' ? w.status?.key === 'paused' || w.status?.key === 'failed' || w.status?.failed || w.status?.credits : w.status?.key === k));
   const tabs = [
     { key: 'all', label: '全部', n: all.length },
     { key: 'making', label: '制作中', n: byKey('making').length },

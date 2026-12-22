@@ -5,13 +5,30 @@
 //              burnPlan —— 按计划把字、箭头、标签图标烧进无字版（网站上的成片）；同一份计划也用来出剪映工程
 // 12-19 / 12-20 珠宝口播试做验证过（d97 试做脚本）：无字版口播一字不差、画面最顺；擦字用 OCR 紧框 + 一条字幕带，糊痕最小。
 import { join } from 'node:path';
-import { writeFileSync, existsSync, mkdirSync } from 'node:fs';
-import { extractFrame, ffmpeg, probe, toDataUrl, escapeFilterPath } from '@lj/media';
+import { writeFileSync, existsSync, statSync } from 'node:fs';
+import { extractFrameStrip, ffmpeg, probe, toDataUrl, escapeFilterPath } from '@lj/media';
+import { AppError, ERR } from '@lj/shared';
 
 export const OVERLAY_V = 1;
 const STEP = 0.5;
 const r3 = (x) => Math.round(Number(x) * 1000) / 1000;
 const clamp01 = (x) => Math.max(0, Math.min(1, Number(x) || 0));
+
+/** 限并发跑一批（保持输入顺序）。看原视频里逐帧的视觉 / OCR 调用都用它压住峰值，别把上游打爆。 */
+async function mapLimit(list, limit, fn) {
+  const out = new Array(list.length);
+  let i = 0;
+  let err = null;
+  const worker = async () => {
+    while (i < list.length && !err) {
+      const k = i++;
+      try { out[k] = await fn(list[k], k); } catch (e) { if (!err) err = e; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, list.length)) }, worker));
+  if (err) throw err;
+  return out;
+}
 
 // —— 1. 看原视频：精确记录原片上后期加的东西 ——
 
@@ -96,47 +113,71 @@ export function mergeTracks(lines, step = STEP) {
   return tracks.map((k, i) => ({ id: `ov${i + 1}`, kind: k.kind, text: k.text || '', box: k.box.map(r3), start: r3(Math.max(0, k.first - step / 2)), end: r3(k.last + step / 2), color: k.color || '', stroke: k.stroke || '' }));
 }
 
-/** 看原视频那一步调用：返回 { v, step, tracks }；失败不挡流程（返回 null，生成前退回按原来的文字框擦） */
-export async function recordOverlays(S, ctx, { src, end, dir, label = '看原视频' }) {
+/**
+ * 看原视频那一步调用：返回 { v, step, tracks }；失败不挡流程（返回 null，生成前退回按原来的文字框擦）
+ * aborted（2026-12-22）：可选回调，主链路失败 / 被取消后返回 true；在发出下一批看图 / 下一帧 OCR 前检查，取消错误照常往外抛
+ */
+export async function recordOverlays(S, ctx, { src, end, dir, label = '看原视频', aborted = null }) {
+  const checkAbort = () => { if (aborted?.()) throw new AppError(ERR.CANCELLED, '任务已取消'); };
+  checkAbort();
   const info = await probe(src);
   const len = Math.min(Number(end) || info.duration, info.duration);
   const step = Math.max(STEP, len / 120);
-  const times = [];
-  for (let t = Math.min(0.1, len / 2); t < len; t += step) times.push(r3(t));
+  const start = Math.min(0.1, len / 2);
   const ow = 504, oh = Math.max(28, Math.round((ow * (info.height || 1920)) / (info.width || 1080) / 28) * 28);
-  mkdirSync(join(dir, 'ov'), { recursive: true });
-  const frames = [];
-  for (const [i, t] of times.entries()) {
-    const f = await extractFrame(src, t, join(dir, 'ov', `f_${i}.jpg`), { width: 540 });
-    const o = join(dir, 'ov', `o_${i}.jpg`);
-    await ffmpeg(['-i', f, '-vf', `scale=${ow}:${oh}`, '-q:v', '2', o]);
-    frames.push({ t, f, o });
-  }
-  // 视觉模型：5 帧一批标类别 / 颜色 / 箭头贴纸
+  // 2026-12-21 提速：原来每帧起 2 个 ffmpeg（抽帧 + 缩放到 504×oh），一条 60 秒的片子就是 240 个进程，
+  // 时间几乎全花在进程启动上。改成一次解码、split 出两套图：看类别用 540 宽，OCR 用 504×oh（28 的整数倍）。
+  const strip = await extractFrameStrip(src, join(dir, 'ov'), { start, step, variants: [{ name: 'f', width: 540 }, { name: 'o', width: ow, height: oh }] }).catch((e) => {
+    ctx.warn(`原片这一遍抽帧失败：${e.message}`);
+    return [];
+  });
+  if (!strip.length) return null;
+  const frames = strip.map((x) => ({ t: r3(x.t), f: x.f, o: x.o }));
+  // 视觉模型：5 帧一批标类别 / 颜色 / 箭头贴纸，默认 3 批同时跑（原来是串行）
   const vis = new Map();
-  for (let i = 0; i < frames.length; i += 5) {
-    const batch = frames.slice(i, i + 5);
+  const visLimit = Math.max(1, Number(S.cfg.vision?.overlayConcurrency) || 3);
+  const batches = [];
+  for (let i = 0; i < frames.length; i += 5) batches.push(frames.slice(i, i + 5));
+  // 2026-12-22 A1：每帧的图只转一次 dataURL（视觉用 f、OCR 用 o；同一个文件被两路用到也只转一次），
+  // OCR 重试直接复用同一个 Promise；转换失败时从表里删掉，重试会重新转。
+  const frameUrls = new Map();
+  const frameUrl = (file, maxEdge = 960) => {
+    const k = `${file}|${maxEdge}`;
+    let p = frameUrls.get(k);
+    if (!p) {
+      p = toDataUrl(file, { maxEdge }).catch((e) => { frameUrls.delete(k); throw e; });
+      frameUrls.set(k, p);
+    }
+    return p;
+  };
+  // 2026-12-22 提速：看图（类别/颜色）和 OCR（读字框）互不依赖，原来是一整段等完再跑下一整段；
+  // 现在两路同时发，各用自己的并发上限。合并（frameLines）等两路都回来之后再做，语义不变。
+  const visionJob = mapLimit(batches, visLimit, async (batch) => {
     try {
-      const images = await Promise.all(batch.map(async (x) => ({ url: await toDataUrl(x.f, { maxEdge: 960 }), label: `第 ${x.t} 秒` })));
+      checkAbort();
+      const images = await Promise.all(batch.map(async (x) => ({ url: await frameUrl(x.f), label: `第 ${x.t} 秒` })));
       const r = await S.llm(ctx, 'overlayLocate', { times: batch.map((x) => x.t) }, { vision: true, images, label });
       (r?.frames || []).forEach((fr, k) => { const t = Number(fr?.t); const key = Number.isFinite(t) ? batch.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a)).t : batch[k]?.t; if (key != null) vis.set(key, fr.items || []); });
-    } catch (e) { if (e?.code === 'INSUFFICIENT_CREDITS') throw e; ctx.warn(`第 ${batch[0].t} 秒起这几帧的文字类别没认出来：${e.message}`); }
-  }
-  // OCR：一帧一次，格式不对重问（最多 3 次）
-  const lines = [];
+    } catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; ctx.warn(`第 ${batch[0].t} 秒起这几帧的文字类别没认出来：${e.message}`); }
+  });
+  // OCR：一帧一次，格式不对重问（最多 3 次）；并发 = overlayConcurrency×2（读字比看图轻，可以多放几个）
   let miss = 0;
   const ocrOne = async (fr) => {
     let ocr = null;
     for (let k = 0; k < 3 && ocr === null; k++) {
       try {
-        const txt = await S.llm(ctx, 'overlayOcr', {}, { vision: true, json: false, model: S.cfg.vision?.ocrModel, images: [{ url: await toDataUrl(fr.o, { maxEdge: 960 }) }], label });
+        checkAbort();
+        const txt = await S.llm(ctx, 'overlayOcr', {}, { vision: true, json: false, model: S.cfg.vision?.ocrModel, images: [{ url: await frameUrl(fr.o) }], label });
         ocr = parseOcr(txt);
-      } catch (e) { if (e?.code === 'INSUFFICIENT_CREDITS') throw e; ocr = null; }
+      } catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; ocr = null; }
     }
     if (ocr === null) { miss++; ocr = []; }
-    return frameLines(fr.t, ocr, vis.get(fr.t) || []);
+    return ocr;
   };
-  for (let i = 0; i < frames.length; i += 4) (await Promise.all(frames.slice(i, i + 4).map(ocrOne))).forEach((x) => lines.push(...x));
+  const [, gotOcr] = await Promise.all([visionJob, mapLimit(frames, visLimit * 2, ocrOne)]);
+  checkAbort();
+  const lines = [];
+  for (const [i, fr] of frames.entries()) lines.push(...frameLines(fr.t, gotOcr[i] || [], vis.get(fr.t) || []));
   if (miss) ctx.warn(`有 ${miss} 帧的文字位置没读出来（前后帧会补上）`);
   const tracks = mergeTracks(lines, step);
   ctx.log(`原片上的字和贴纸：${tracks.filter((x) => x.kind === '字幕').length} 处字幕、${tracks.filter((x) => /标题|花字/.test(x.kind)).length} 处标题花字、${tracks.filter((x) => x.kind === '标签').length} 处产品标签、${tracks.filter((x) => x.kind === '箭头').length} 个箭头${tracks.some((x) => x.kind === '彩带') ? '、彩带特效' : ''}`);
@@ -181,13 +222,52 @@ export function timeChunks(chunks, { start, end, pauses = [] }) {
   return chunks.map((c, i) => ({ ...c, start: r3(bounds[i]), end: r3(bounds[i + 1]) }));
 }
 
-/** 一段声音里说话的停顿（-35dB、0.12 秒以上）：[[开始,结束]]，以及开口 / 收口时间 */
-export async function speechPauses(file) {
-  let log = '';
-  try { await ffmpeg(['-i', file, '-vn', '-af', 'silencedetect=noise=-35dB:d=0.12', '-f', 'null', '-'], { onStderr: (s) => { log += s; } }); } catch (_) {}
-  const sil = [];
-  for (const m of log.matchAll(/silence_start: ([\d.]+)[\s\S]*?silence_end: ([\d.]+)/g)) sil.push([Number(m[1]), Number(m[2])]);
-  return sil;
+/**
+ * 解析 ffmpeg silencedetect 的 stderr：逐行配对 silence_start / silence_end。
+ * 2026-12-22 B3：原来用一条正则跨行配对，末尾「一直静音到文件结束」只有 silence_start 没有 silence_end 会丢掉，
+ * 导致收口时间算成整段时长（字幕尾巴拖进静音）；现在用日志里的 Duration 把末尾静音补全为 [start, 文件时长]。
+ */
+export function parseSilenceLog(log, { end = null } = {}) {
+  const out = [];
+  let open = null;
+  for (const line of String(log || '').split(/\r?\n/)) {
+    const a = line.match(/silence_start:\s*(-?[\d.]+)/);
+    if (a) { open = Math.max(0, Number(a[1])); continue; }
+    const b = line.match(/silence_end:\s*(-?[\d.]+)/);
+    if (b && open != null) { const e = Number(b[1]); if (e > open) out.push([open, e]); open = null; }
+  }
+  if (open != null && Number.isFinite(end) && end > open) out.push([open, end]);
+  return out;
+}
+
+// 2026-12-22 B3：停顿检测结果缓存（按 路径+mtime+大小+阈值）。同一段音频在重试 / 多段共用时不再重复解码。
+const pauseCache = new Map();
+const PAUSE_CACHE_MAX = 200;
+export function clearSpeechPausesCache() { pauseCache.clear(); }
+
+/**
+ * 一段声音里说话的停顿（-35dB、0.12 秒以上）：[[开始,结束]]，以及开口 / 收口时间。
+ * 2026-12-22 B3：先下混单声道 16k 再 silencedetect（解码量小很多，结果一致到 10ms 级）；
+ * 末尾静音补到文件时长；结果有界缓存。
+ */
+export async function speechPauses(file, { noise = -35, minDur = 0.12 } = {}) {
+  if (!file) return [];
+  let key = `${file}|${noise}|${minDur}`;
+  try { const st = statSync(file); key += `|${st.mtimeMs}|${st.size}`; } catch (_) { return []; }
+  const hit = pauseCache.get(key);
+  if (hit) return hit;
+  const job = (async () => {
+    let log = '';
+    try { await ffmpeg(['-i', file, '-vn', '-ac', '1', '-ar', '16000', '-af', `silencedetect=noise=${noise}dB:d=${minDur}`, '-f', 'null', '-'], { onStderr: (s) => { log += s; } }); } catch (_) {}
+    let dur = null;
+    const dm = log.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (dm) dur = Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3]);
+    return parseSilenceLog(log, { end: dur });
+  })();
+  pauseCache.set(key, job);
+  while (pauseCache.size > PAUSE_CACHE_MAX) pauseCache.delete(pauseCache.keys().next().value);
+  job.catch(() => { if (pauseCache.get(key) === job) pauseCache.delete(key); });
+  return job;
 }
 
 /** 原片时间 → 新片时间：按段线性映射（新片每段比原片长 / 短） */
@@ -211,11 +291,14 @@ export async function buildTextPlan({ width, height, duration, segs = [], tracks
   const subColor = colorOf(subTracks.find((k) => k.color)?.color, '#FFFFFF');
   const subStroke = colorOf(subTracks.find((k) => k.stroke)?.stroke, '#000000');
   const segMap = segs.map((s) => ({ from: s.from, to: s.to, newStart: s.newStart, newDur: s.newDur }));
-  // 字幕：每段按自己说话的停顿分时间
-  for (const s of segs) {
+  // 字幕：每段按自己说话的停顿分时间。
+  // 2026-12-22 B3：各段停顿检测先并行发起（原来逐段串行等 ffmpeg 解码），speechPauses 内部按文件缓存。
+  const needPauses = segs.map((s) => (s.audio && (s.plan?.subs || []).some((x) => String(x.text || '').trim()) ? speechPauses(s.audio) : Promise.resolve([])));
+  const allPauses = await Promise.all(needPauses);
+  for (const [si, s] of segs.entries()) {
     const subs = (s.plan?.subs || []).filter((x) => String(x.text || '').trim());
     if (!subs.length) continue;
-    const pauses = s.audio ? await speechPauses(s.audio) : [];
+    const pauses = allPauses[si] || [];
     const lead = pauses.length && pauses[0][0] < 0.05 ? pauses[0][1] : 0;
     const tail = pauses.filter((x) => x[1] >= s.newDur - 0.05)[0];
     const speakEnd = tail ? tail[0] : s.newDur;

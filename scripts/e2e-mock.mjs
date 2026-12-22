@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'lj-e2e-'));
 const port = 18000 + Math.floor(Math.random() * 1000);
-Object.assign(process.env, { PROVIDER_MODE: 'mock', DATA_DIR: dataDir, PORT: String(port), PUBLIC_URL: `http://127.0.0.1:${port}`, EMBEDDED_MOCK_CLIENT: '1', LJ_SKIP_DOTENV: '1', MOCK_VIDEO_LATENCY_MS: '300', SEGMENT_MIN_SEC: '4', MOCK_CAPTCHA_AFTER: process.env.MOCK_CAPTCHA_AFTER || '2', MOCK_VIDEO_FAIL_FIRST: '1', MOCK_CAPTCHA_AT: '6,9,12,15,18,21,24,27,30' });
+Object.assign(process.env, { PROVIDER_MODE: 'mock', DATA_DIR: dataDir, PORT: String(port), PUBLIC_URL: `http://127.0.0.1:${port}`, EMBEDDED_MOCK_CLIENT: '1', LJ_SKIP_DOTENV: '1', MOCK_VIDEO_LATENCY_MS: '300', SEGMENT_MIN_SEC: '4', MOCK_CAPTCHA_AFTER: process.env.MOCK_CAPTCHA_AFTER || '2', MOCK_VIDEO_FAIL_FIRST: '1', MOCK_CAPTCHA_AT: '6,9,12,15,18,21,24,27,30',
+  // P0-3 默认每段好了自动合成；本端到端主流程刻意验证「手动点合成成片 + 合成中改文案被拦 + 只合成一次」，这里显式关掉自动合成（自动合成由单元测试覆盖）
+  AUTO_FINALIZE: '0' });
 const { createApp } = await import('../server/src/app.js');
 const { synthImage, synthVideo, synthSpeech, readMetadata, probe } = await import('@lj/media');
 let app = await createApp({}, { logger: false });

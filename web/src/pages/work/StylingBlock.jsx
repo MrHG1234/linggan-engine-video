@@ -6,10 +6,10 @@ import { post, put } from '../../lib/api.js';
 import { useApp } from '../../lib/store.jsx';
 import { AsyncButton } from '../../components/ui.jsx';
 
-export default function StylingBlock({ p, reload, finalizing }) {
+export default function StylingBlock({ p, reload, finalizing, defaultOpen = true }) {
   const { toast, toastError } = useApp();
   const S = p.styling;
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
   const [draft, setDraft] = useState({});
   const [scene, setScene] = useState('');
   const [opening, setOpening] = useState('');

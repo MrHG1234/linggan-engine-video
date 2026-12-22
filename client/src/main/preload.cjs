@@ -15,6 +15,9 @@ contextBridge.exposeInMainWorld('ljClient', {
   saveDir: () => ipcRenderer.invoke('lj:saveDir'),
   pickSaveDir: () => ipcRenderer.invoke('lj:pickSaveDir'),
   openSaveDir: () => ipcRenderer.invoke('lj:openSaveDir'),
+  /** 导出到剪映：客户端直接下载工程并解压到剪映的草稿位置，用户只点一下 */
+  jianyingDefaultRoot: () => ipcRenderer.invoke('lj:jianyingDefaultRoot'),
+  installJianyingDraft: (opts) => ipcRenderer.invoke('lj:installJianyingDraft', opts),
   onState: (cb) => { const h = (_e, s) => cb(s); ipcRenderer.on('lj:state', h); return () => ipcRenderer.off('lj:state', h); },
   onLog: (cb) => { const h = (_e, s) => cb(s); ipcRenderer.on('lj:log', h); return () => ipcRenderer.off('lj:log', h); },
 });

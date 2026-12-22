@@ -28,7 +28,10 @@ export class AppError extends Error {
 }
 
 // 明确不该重试的错误码：重试同样的输入只会得到同样的结果，还会白扣积分 / 让任务无限排队。
-const NOT_RETRYABLE = ['PROVIDER_REJECT', 'BAD_INPUT', 'PROVIDER_CONFIG', 'CONTENT_BLOCKED', 'PRIVACY_VIDEO', 'PRIVACY_IMAGE', 'INSUFFICIENT_CREDITS', 'CREDIT_CAP', 'CANCELLED'];
+export const NOT_RETRYABLE = ['PROVIDER_REJECT', 'BAD_INPUT', 'PROVIDER_CONFIG', 'CONTENT_BLOCKED', 'PRIVACY_VIDEO', 'PRIVACY_IMAGE', 'INSUFFICIENT_CREDITS', 'CREDIT_CAP', 'CANCELLED'];
+
+/** 只看错误码判断还能不能重试（没有错误码时按可重试处理，与原来的默认一致） */
+export const isRetryableCode = (code) => (code ? !NOT_RETRYABLE.includes(code) : true);
 
 export const isRetryable = (e) => {
   if (!e) return false;
@@ -47,7 +50,7 @@ export const ERROR_TEXT = {
   CONTENT_BLOCKED: '这段内容没有通过安全检查，请换一条对标或调整补充要求',
   INSUFFICIENT_CREDITS: '积分不足，请充值或联系管理员',
   CREDIT_CAP: '这条视频已用到单条积分上限，已暂停，避免超支',
-  PROVIDER_CONFIG: '服务暂未开通，请联系管理员',
+  PROVIDER_CONFIG: '这条视频暂时做不了：系统里有一项服务还没准备好，不是你这边的问题，我们已经记下来会尽快处理；可以先换一条或稍后再来',
   PROVIDER_ERROR: '生成服务有点忙，系统会自动重试',
   PROVIDER_REJECT: '这次生成没能提交成功，系统已停下等我们处理，不用反复重试',
   BAD_INPUT: '参数有误',

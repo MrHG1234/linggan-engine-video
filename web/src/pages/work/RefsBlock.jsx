@@ -12,9 +12,9 @@ const KEEP = '';
 const SCENE_KEEP = '__keep'; // 背景：保持原视频的（默认是换成相近场景）
 const NEW = '__new';
 
-export default function RefsBlock({ p, reload, bridge, finalizing }) {
+export default function RefsBlock({ p, reload, bridge, finalizing, defaultOpen = true }) {
   const { toast, toastError } = useApp();
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
   const [lists, setLists] = useState({ scenes: [], persons: [] });
   const cur = { scene: p.sceneRef?.assetId || (p.sceneKeep ? SCENE_KEEP : KEEP), person: p.person?.id || KEEP };
   const [draft, setDraft] = useState(cur);

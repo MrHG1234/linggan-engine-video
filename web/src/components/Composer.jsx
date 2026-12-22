@@ -93,18 +93,43 @@ const Composer = forwardRef(function Composer({ value, onChange, placeholder = '
     return () => { alive = false; clearTimeout(t); };
   }, [pop?.q, !!pop]);
   useEffect(() => setActive(0), [pop?.kind, pop?.q]);
+  // 点弹层以外的地方就收起来（连续多选时点完里面不会关）
+  useEffect(() => {
+    if (!pop) return;
+    const h = (e) => {
+      if (root.current?.contains(e.target)) return;
+      if (e.target?.closest?.('.atpop')) return;
+      setPop(null);
+    };
+    document.addEventListener('mousedown', h);
+    return () => document.removeEventListener('mousedown', h);
+  }, [!!pop]);
 
-  const insert = useCallback((kind, it) => {
+  /** keep=true：鼠标点选时插入但不关弹层，停在插入点后面，方便接着点下一项 */
+  const insert = useCallback((kind, it, { keep = false } = {}) => {
+    const rootEl = root.current;
+    if (!rootEl) return;
+    // 已经选过的再点就不重复插（列表里保持打勾）
+    if (keep && [...rootEl.querySelectorAll('.mention')].some((e) => e.dataset.kind === kind && e.dataset.id === String(it.id))) return;
     const el = chipEl(kind, it.id, it.name);
     const r = atRange.current;
-    if (r && root.current.contains(r.startContainer)) { r.deleteContents(); r.insertNode(el); }
-    else root.current.appendChild(el);
+    const sel = window.getSelection();
+    if (r && rootEl.contains(r.startContainer)) { r.deleteContents(); r.insertNode(el); }
+    else if (sel?.rangeCount && rootEl.contains(sel.getRangeAt(0).startContainer)) { const cr = sel.getRangeAt(0); cr.deleteContents(); cr.insertNode(el); }
+    else rootEl.appendChild(el);
     const sp = document.createTextNode(' ');
     el.after(sp);
-    const sel = window.getSelection(); const nr = document.createRange(); nr.setStartAfter(sp); nr.collapse(true); sel.removeAllRanges(); sel.addRange(nr);
+    const nr = document.createRange(); nr.setStartAfter(sp); nr.collapse(true);
+    if (sel) { sel.removeAllRanges(); sel.addRange(nr); }
     atRange.current = null;
-    setPop(null);
     emit();
+    if (!keep) { setPop(null); return; }
+    let x = null; let y = null;
+    try {
+      const rr = nr.getBoundingClientRect(); const box = rootEl.getBoundingClientRect();
+      if (rr && (rr.left || rr.top || rr.bottom)) { x = Math.max(0, rr.left - box.left); y = rr.bottom - box.top + 6; }
+    } catch (_) {}
+    setPop((p) => (p ? { q: '', kind, x: x == null ? p.x : x, y: y == null ? p.y + 34 : y } : null));
   }, [emit]);
   useImperativeHandle(ref, () => ({ insert: (kind, it) => insert(kind, it), focus: () => root.current?.focus(), clear: () => { root.current.innerHTML = ''; emit(); } }), [insert, emit]);
 
@@ -140,7 +165,7 @@ const Composer = forwardRef(function Composer({ value, onChange, placeholder = '
           </div>
           <div className="atlist">
             {list.length ? list.slice(0, 40).map((it, i) => (
-              <button type="button" key={it.id} className={`ati ${i === active ? 'hover' : ''}`} onMouseEnter={() => setActive(i)} onClick={() => insert(kind.key, it)}>
+              <button type="button" key={it.id} className={`ati ${i === active ? 'hover' : ''}`} onMouseEnter={() => setActive(i)} onClick={() => insert(kind.key, it, { keep: true })}>
                 {it.thumb ? <img className="ati-th" src={it.thumb} alt="" referrerPolicy="no-referrer" /> : <span className="ati-ph"><kind.icon size={15} /></span>}
                 <div className="grow" style={{ minWidth: 0 }}>
                   <div className="ellipsis">{it.name}</div>

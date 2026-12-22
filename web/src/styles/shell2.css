@@ -56,6 +56,8 @@
 .cap .bar i { display: block; height: 100%; background: var(--brand-grad); }
 .cap.paused { background: rgba(255, 200, 92, .08); border-color: rgba(255, 200, 92, .4); }
 .cap.paused .st { color: var(--gold); }
+.cap.failed { background: rgba(255, 200, 92, .08); border-color: rgba(255, 200, 92, .4); }
+.cap.failed .st { color: var(--gold); }
 .cap.done { background: rgba(52, 211, 153, .08); border-color: rgba(52, 211, 153, .4); }
 .cap.done .st { color: var(--green); }
 .cap.find { background: rgba(255, 255, 255, .05); border-color: var(--border-strong); }

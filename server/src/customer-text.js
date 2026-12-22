@@ -59,6 +59,8 @@ export function customerError(code, message) {
   if (!message && !code) return null;
   // 上游拒收一律用大白话：报文里必然带上游厂商名、参数名、模型名（400 InvalidParameter / content[4] / doubao-seedance-2-5），不能给客户看
   if (code === 'PROVIDER_REJECT') return ERROR_TEXT[code];
+  // 服务配置缺口是平台侧的问题：具体缺哪个环境变量只给管理员看，客户一律看到大白话
+  if (code === 'PROVIDER_CONFIG') return ERROR_TEXT[code];
   if (code && ERROR_TEXT[code] && (!message || /PrivacyInformation|Seedance|Kling|火山|方舟|模型|API|token|ECONN|fetch|HTTP|\b[45]\d\d\b|stack|undefined|null/i.test(message))) return ERROR_TEXT[code];
   const s = scrub(message);
   if (/ECONN|ETIMEDOUT|socket|fetch failed|TypeError|ReferenceError|SyntaxError|Cannot read|undefined is not/i.test(s)) return '处理时遇到网络或系统问题，系统会自动重试；如果一直不行请联系我们';

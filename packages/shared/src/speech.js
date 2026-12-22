@@ -3,45 +3,122 @@
 //     4.6 秒字幕已经换成下一句）。按 ASR 切段，参考视频里就带上了下一句的开头，模型照着把原话说出来。
 //   - 做法：在 ASR 边界附近找声音里最深的停顿，把句子边界挪到停顿上；口播作品的分段边界再吸附到句子之间的停顿。
 
-/** 句子之间的停顿：在 ASR 边界前后找最安静的那一小段（env：每 step 秒一个 dB 值） */
-export function calibrateSentences(sentences = [], env = [], { step = 0.05, before = 1.6, after = 0.6, minDb = -32 } = {}) {
-  const out = (sentences || []).map((s) => ({ ...s }));
-  if (out.length < 2 || !env.length) return out;
-  const at = (t) => env[Math.max(0, Math.min(env.length - 1, Math.round(t / step)))];
-  for (let i = 0; i < out.length - 1; i++) {
-    const a = out[i], b = out[i + 1];
-    const asr = (Number(a.end) + Number(b.start)) / 2;
-    // 只在这两句自己的范围里找（各留 0.3 秒，不把一句话挤没）
-    const lo = Math.max(Number(a.start) + 0.3, asr - before);
-    const hi = Math.min(Number(b.end) - 0.3, asr + after);
-    if (!(hi > lo)) continue;
-    let best = null;
-    for (let t = lo; t <= hi + 1e-9; t += step) {
-      const v = at(t);
-      if (best == null || v < best.v) best = { t, v };
+// 2026-12-22 B6：长空白检测（音频包络里的安静区间 / ASR 句子里的长静音）
+//   有些 ASR 句子把两句话并成一句（中间停了一秒多还在同一句里），或者时间跨过一大段静音：
+//   calibrateSentences 原来只修句子之间的边界，句子内部的长空白不管，切段 / 吸附边界时就没有可用的停顿点。
+//   这里从包络里找出连续安静区间（<= minDb），句子内部的达到 minSilence 的长静音把句子拆成多片（边界落在静音两端）。
+
+/** 从包络里找安静区间：[{ start, end }]（秒，绝对时间；end 是最后一个安静采样点的时刻）。连续 <= minDb 的样本，长度 >= minDur 秒才算 */
+export function silenceRuns(env = [], { step = 0.05, minDb = -32, minDur = 0.12 } = {}) {
+  const runs = [];
+  if (!Array.isArray(env) || !env.length || !(step > 0)) return runs;
+  let i0 = -1;
+  for (let i = 0; i <= env.length; i++) {
+    const quiet = i < env.length && Number(env[i]) <= minDb;
+    if (quiet) { if (i0 < 0) i0 = i; continue; }
+    if (i0 >= 0) {
+      const dur = (i - i0) * step;
+      if (dur + 1e-9 >= minDur) runs.push({ start: r3(i0 * step), end: r3((i - 1) * step) });
+      i0 = -1;
     }
-    // 不够安静（找不到真正的停顿）就保留 ASR 的边界
-    if (!best || best.v > minDb) continue;
-    // 停顿的范围：从最安静的点往两边扩到 -32dB 以上为止
-    let s0 = best.t, s1 = best.t;
-    while (s0 - step >= lo && at(s0 - step) <= minDb) s0 -= step;
-    while (s1 + step <= hi && at(s1 + step) <= minDb) s1 += step;
-    const end = r3(s0), start = r3(Math.max(s0, s1));
-    if (Math.abs(end - Number(a.end)) < 0.05 && Math.abs(start - Number(b.start)) < 0.05) continue;
-    a.asrEnd = a.asrEnd ?? a.end; b.asrStart = b.asrStart ?? b.start;
-    a.end = end; b.start = start;
-    a.calibrated = true; b.calibrated = true;
   }
-  // 字级时间按新的句子范围等比缩放（ASR 的字时间本身也是从句子范围摊出来的）
-  for (const s of out) {
-    if (!s.calibrated || !Array.isArray(s.words) || !s.words.length) continue;
-    const o0 = Number(s.asrStart ?? s.start), o1 = Number(s.asrEnd ?? s.end);
-    const span = o1 - o0;
-    if (!(span > 0)) continue;
-    const k = (Number(s.end) - Number(s.start)) / span;
-    s.words = s.words.map((w) => ({ ...w, s: r3(Number(s.start) + (Number(w.s) - o0) * k), e: r3(Number(s.start) + (Number(w.e) - o0) * k) }));
+  return runs;
+}
+
+/**
+ * 把跨了长静音的 ASR 句子拆开（2026-12-22 B6）。
+ *   - 只拆句子内部的安静区间（两端各留 minPart 秒，不把句首 / 句尾挤没），长度 >= minSilence；
+ *   - 前一片结束 = 静音开始，后一片开始 = 静音结束（句间停顿的中点就是静音正中，切段会落在静音里）；
+ *   - 有字级时间（words）就按字的中点归片、文本也用字拼回去；没有就按各片时长占比切文本（拼回去和原文一样）。
+ *   - 没拆分时原样返回那份句子对象（不额外复制）。
+ */
+export function splitSentencesAtSilence(sentences = [], env = [], { step = 0.05, minDb = -32, minSilence = 0.8, minPart = 0.35 } = {}) {
+  const runs = minSilence > 0 && Array.isArray(env) && env.length ? silenceRuns(env, { step, minDb, minDur: minSilence }) : [];
+  const out = [];
+  for (const s of sentences || []) {
+    const start = Number(s.start), end = Number(s.end);
+    const inner = end > start ? runs.filter((q) => q.start >= start + minPart - 1e-9 && q.end <= end - minPart + 1e-9) : [];
+    if (!inner.length) { out.push(s); continue; }
+    const bounds = [{ start, end: inner[0].start }];
+    for (let i = 0; i < inner.length; i++) bounds.push({ start: inner[i].end, end: i + 1 < inner.length ? inner[i + 1].start : end });
+    const words = Array.isArray(s.words) ? s.words : [];
+    if (!words.length && ![...String(s.text || '')].length) { out.push(s); continue; }
+    const pieces = [];
+    if (words.length) {
+      const groups = bounds.map(() => []);
+      for (const w of words) {
+        const mid = (Number(w.s) + Number(w.e)) / 2;
+        let k = 0;
+        for (let j = 0; j < bounds.length; j++) if (mid >= bounds[j].start - 1e-9) k = j;
+        groups[k].push(w);
+      }
+      for (let k = 0; k < bounds.length; k++) {
+        if (!groups[k].length) continue;
+        const text = groups[k].map((w) => String(w.w ?? '')).join('').trim();
+        pieces.push({ ...s, start: r3(bounds[k].start), end: r3(bounds[k].end), text: text || String(s.text || '').trim(), words: groups[k] });
+      }
+    } else {
+      const chars = [...String(s.text || '')];
+      const spans = bounds.map((b) => Math.max(0.01, b.end - b.start));
+      const sum = spans.reduce((a, b) => a + b, 0) || 1;
+      let at = 0;
+      for (let k = 0; k < bounds.length; k++) {
+        const rest = bounds.length - 1 - k;
+        let n = k === bounds.length - 1 ? chars.length - at : Math.round((chars.length * spans[k]) / sum);
+        n = Math.max(rest === 0 ? 0 : 1, Math.min(n, chars.length - at - rest));
+        const text = chars.slice(at, at + n).join('').trim();
+        at += n;
+        if (!text) continue;
+        pieces.push({ ...s, start: r3(bounds[k].start), end: r3(bounds[k].end), text });
+      }
+    }
+    if (pieces.length > 1) out.push(...pieces); else out.push(s);
   }
   return out;
+}
+
+/** 句子之间的停顿：在 ASR 边界前后找最安静的那一小段（env：每 step 秒一个 dB 值） */
+export function calibrateSentences(sentences = [], env = [], { step = 0.05, before = 1.6, after = 0.6, minDb = -32, splitSilence = 0.8, splitMinPart = 0.35 } = {}) {
+  const out = (sentences || []).map((s) => ({ ...s }));
+  if (!env.length) return out;
+  if (out.length >= 2) {
+    const at = (t) => env[Math.max(0, Math.min(env.length - 1, Math.round(t / step)))];
+    for (let i = 0; i < out.length - 1; i++) {
+      const a = out[i], b = out[i + 1];
+      const asr = (Number(a.end) + Number(b.start)) / 2;
+      // 只在这两句自己的范围里找（各留 0.3 秒，不把一句话挤没）
+      const lo = Math.max(Number(a.start) + 0.3, asr - before);
+      const hi = Math.min(Number(b.end) - 0.3, asr + after);
+      if (!(hi > lo)) continue;
+      let best = null;
+      for (let t = lo; t <= hi + 1e-9; t += step) {
+        const v = at(t);
+        if (best == null || v < best.v) best = { t, v };
+      }
+      // 不够安静（找不到真正的停顿）就保留 ASR 的边界
+      if (!best || best.v > minDb) continue;
+      // 停顿的范围：从最安静的点往两边扩到 -32dB 以上为止
+      let s0 = best.t, s1 = best.t;
+      while (s0 - step >= lo && at(s0 - step) <= minDb) s0 -= step;
+      while (s1 + step <= hi && at(s1 + step) <= minDb) s1 += step;
+      const end = r3(s0), start = r3(Math.max(s0, s1));
+      if (Math.abs(end - Number(a.end)) < 0.05 && Math.abs(start - Number(b.start)) < 0.05) continue;
+      a.asrEnd = a.asrEnd ?? a.end; b.asrStart = b.asrStart ?? b.start;
+      a.end = end; b.start = start;
+      a.calibrated = true; b.calibrated = true;
+    }
+    // 字级时间按新的句子范围等比缩放（ASR 的字时间本身也是从句子范围摊出来的）
+    for (const s of out) {
+      if (!s.calibrated || !Array.isArray(s.words) || !s.words.length) continue;
+      const o0 = Number(s.asrStart ?? s.start), o1 = Number(s.asrEnd ?? s.end);
+      const span = o1 - o0;
+      if (!(span > 0)) continue;
+      const k = (Number(s.end) - Number(s.start)) / span;
+      s.words = s.words.map((w) => ({ ...w, s: r3(Number(s.start) + (Number(w.s) - o0) * k), e: r3(Number(s.start) + (Number(w.e) - o0) * k) }));
+    }
+  }
+  // 2026-12-22 B6：句子内部跨了长静音的拆开（splitSilence<=0 可关闭；没有长静音时结果与原来一致）
+  return splitSilence > 0 ? splitSentencesAtSilence(out, env, { step, minDb, minSilence: splitSilence, minPart: splitMinPart }) : out;
 }
 
 /** 句子之间可以下刀的位置（前一句说完和后一句开口的中点） */
@@ -55,16 +132,21 @@ export function sentenceGaps(sentences = []) {
 /**
  * 口播作品：分段边界吸附到句子之间（不在一句话中间切）。
  * 每个中间边界挪到最近的句间停顿；挪完太短（< minSec，万相最短生成 2 秒）或撞到一起的边界去掉（两段合并）。
+ * hardCuts（2026-12-22）：原片的硬切点 / 换装点。边界本来就在硬切点附近（±0.6 秒，由 planSemanticSegments 对齐过）时
+ * 保留在硬切点上，不再被挪到句间停顿 —— 否则换装视频里会把两套衣服并进同一段。不传 hardCuts 时行为与原来完全一致。
  */
-export function snapSegmentsToSentences(plan = [], sentences = [], { minSec = 2, total } = {}) {
+export function snapSegmentsToSentences(plan = [], sentences = [], { minSec = 2, total, hardCuts = [] } = {}) {
   if (!Array.isArray(plan) || plan.length < 2) return plan;
   const gaps = sentenceGaps(sentences);
   if (!gaps.length) return plan;
   const end = Number(total ?? plan.at(-1).end);
   const segs = plan.map((x) => ({ ...x }));
+  const cuts = (Array.isArray(hardCuts) ? hardCuts : []).map(Number).filter(Number.isFinite);
   const bounds = [0];
   for (let i = 0; i < segs.length - 1; i++) {
     const t = Number(segs[i].end);
+    const nearCut = cuts.reduce((b, x) => (b == null || Math.abs(x - t) < Math.abs(b - t) ? x : b), null);
+    if (nearCut != null && Math.abs(nearCut - t) <= 0.6) { bounds.push(nearCut); continue; }
     const g = gaps.reduce((b, x) => (Math.abs(x - t) < Math.abs(b - t) ? x : b), gaps[0]);
     bounds.push(g);
   }

@@ -1,8 +1,10 @@
 // Electron 主进程：主窗口加载服务端前端；后台运行本机代理（抖音适配器 + 本地 ffmpeg）；托盘常驻。
 import { app, BrowserWindow, Tray, Menu, ipcMain, Notification, safeStorage, shell, nativeImage, dialog } from 'electron';
 import { join } from 'node:path';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { Agent } from '../agent/agent.js';
 import { PlatformManager } from '../adapters/manager.js';
 import { setBinaries } from '@lj/media';
@@ -39,6 +41,26 @@ const publicState = () => ({ connected: state.connected, paired: state.paired, e
 
 /** 成片自动保存的本地文件夹（默认：系统「影片」文件夹下的「灵感引擎成片」；设置里可改） */
 function saveDir() { return loadSettings().saveDir || join(app.getPath('videos'), '灵感引擎成片'); }
+
+/** 剪映专业版默认的草稿位置（用户可在第一次导出时改） */
+function jianyingDefaultRoot() {
+  const tail = ['User Data', 'Projects', 'com.lveditor.draft'];
+  if (process.platform === 'darwin') return join(app.getPath('home'), 'Movies', 'JianyingPro', ...tail);
+  const local = process.env.LOCALAPPDATA || join(app.getPath('home'), 'AppData', 'Local');
+  return join(local, 'JianyingPro', ...tail);
+}
+
+/** 把剪映工程解压到草稿位置（Windows 用 PowerShell Expand-Archive，macOS 用 unzip） */
+const execFileP = promisify(execFile);
+async function unzipTo(zipPath, dest) {
+  if (process.platform === 'win32') {
+    const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Expand-Archive -LiteralPath ${q(zipPath)} -DestinationPath ${q(dest)} -Force`], { windowsHide: true, timeout: 120000 });
+  } else {
+    await execFileP('unzip', ['-o', zipPath, '-d', dest], { timeout: 120000 });
+  }
+}
 
 function resourcesPath(...p) { return app.isPackaged ? join(process.resourcesPath, ...p) : join(app.getAppPath(), ...p); }
 function bundledChromium() {
@@ -131,6 +153,42 @@ app.whenReady().then(async () => {
     const st = loadSettings(); st.saveDir = r.filePaths[0]; saveSettings(st); return st.saveDir;
   });
   ipcMain.handle('lj:openSaveDir', () => shell.openPath(saveDir()));
+  ipcMain.handle('lj:jianyingDefaultRoot', () => jianyingDefaultRoot());
+  /**
+   * 导出到剪映（一键）：用已登录的会话把工程 zip 拉下来，解压到剪映的「草稿位置」。
+   * 返回 { ok: true } 或 { ok: false, error }（error 是给客户看的一句话）。
+   */
+  ipcMain.handle('lj:installJianyingDraft', async (_e, { projectId, renderId, root: rawRoot } = {}) => {
+    try {
+      const pid = String(projectId || ''), rid = String(renderId || '');
+      let root = String(rawRoot || '').trim();
+      if (!pid || !rid) return { ok: false, error: '不知道要导出哪一条成片' };
+      if (!root) return { ok: false, error: '先确认剪映的草稿位置' };
+      if (root.startsWith('~/')) root = join(app.getPath('home'), root.slice(2));
+      if (!win) return { ok: false, error: '稍后再试一下' };
+      const base = settings().serverUrl.replace(/\/+$/, '');
+      const cookies = await win.webContents.session.cookies.get({ url: base });
+      const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      const url = `${base}/api/projects/${encodeURIComponent(pid)}/jianying.zip?render=${encodeURIComponent(rid)}&root=${encodeURIComponent(root)}`;
+      const res = await fetch(url, { headers: cookie ? { cookie } : {} });
+      if (!res.ok) {
+        let msg = '';
+        try { msg = (await res.json())?.error?.message || ''; } catch (_) {}
+        return { ok: false, error: msg || '剪映工程没生成出来，稍后再试' };
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length) return { ok: false, error: '剪映工程没生成出来，稍后再试' };
+      mkdirSync(root, { recursive: true });
+      const zipPath = join(app.getPath('temp'), `lj-jianying-${Date.now()}.zip`);
+      writeFileSync(zipPath, buf);
+      try { await unzipTo(zipPath, root); }
+      finally { try { unlinkSync(zipPath); } catch (_) {} }
+      return { ok: true };
+    } catch (e) {
+      log(`剪映导出失败：${e?.message || e}`);
+      return { ok: false, error: '剪映工程没装进去，稍后再试' };
+    }
+  });
   ipcMain.handle('lj:pickFile', async (_e, opts = {}) => { const r = await dialog.showOpenDialog(win, { properties: ['openFile'], ...opts }); return r.canceled ? null : r.filePaths[0]; });
   createWindow();
   const icon = existsSync(join(app.getAppPath(), 'build', 'tray.png')) ? nativeImage.createFromPath(join(app.getAppPath(), 'build', 'tray.png')) : nativeImage.createEmpty();
