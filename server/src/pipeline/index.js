@@ -11,6 +11,7 @@ import { makeHandler } from './make.js';
 import { saveLocalHandler } from './storage-life.js';
 import { fetchSourceHandler, prefetchBenchmarkHandler } from './fetch-source.js';
 import { recognizeHandler } from './recognize.js';
+import { detectVideoTypeHandler } from './video-type.js';
 import { ERR } from '@lj/shared';
 
 import { stylingHandler } from './outfit-whole.js';
@@ -21,7 +22,7 @@ export function makeHandlers(S) {
   const raw = {
     plan_keywords: planKeywordsHandler(S), find_benchmarks: findHandler(S), analyze_benchmark: analyzeHandler(S),
     lookbook: lookbookHandler(S), portrait: portraitHandler(S), render: renderHandler(S), render_segment: renderSegmentHandler(S), segment_post: segmentPostHandler(S), finalize: finalizeHandler(S),
-    write_script: scriptHandler(S), voice: voiceHandler(S), compose: composeHandler(S), make: makeHandler(S), voice_clone: voiceCloneHandler(S), save_local: saveLocalHandler(S), fetch_source: fetchSourceHandler(S), prefetch_benchmark: prefetchBenchmarkHandler(S), recognize_asset: recognizeHandler(S), styling: stylingHandler(S),
+    write_script: scriptHandler(S), voice: voiceHandler(S), compose: composeHandler(S), make: makeHandler(S), voice_clone: voiceCloneHandler(S), save_local: saveLocalHandler(S), fetch_source: fetchSourceHandler(S), prefetch_benchmark: prefetchBenchmarkHandler(S), recognize_asset: recognizeHandler(S), styling: stylingHandler(S), detect_video_type: detectVideoTypeHandler(S),
   };
   const out = {};
   for (const [type, h] of Object.entries(raw)) {

@@ -358,6 +358,30 @@ ${outfits.map((x) => `#${x.index} ${x.start.toFixed(1)}-${x.end.toFixed(1)}s：$
     },
   },
 
+  videoTypeDetect: {
+    title: '识别视频类型（卡点变装 / 出镜口播 / 商品换物 三选一）',
+    customerLabel: '识别视频类型',
+    source: '新增（2026-12-23 用户定，D100）：选好对标进确认页时系统自动选好视频类型，用户可以改。平台承担费用，不扣积分',
+    model: 'VISION_MODEL（默认 qwen3.7-plus）',
+    build({ title, music, durationSec, speech = {}, labels = [] }) {
+      const system = `你是短视频分类编导。你会收到同一条抖音视频按时间顺序抽出的几张画面，以及标题、音乐和语音转写的情况。请判断这条视频属于下面哪一类（三选一）：
+- outfit（卡点变装）：主要人物在视频里换了两套及以上不同的衣服（跟着音乐节拍切换、前后对比、一件件试穿都算）。
+- talk（出镜口播）：有真人出镜，并且对着镜头说话讲解（带货讲解、干货分享、聊天都算）。只是唱歌、跟着歌对口型、不出声摆姿势都不算说话。
+- product（商品换物）：以展示商品为主——不露脸、只有手和产品、只拍产品，或者人物出镜但不说话、只配背景音乐或旁白。
+判断口径：
+- 画面里有人对着镜头说话（语音转写像是在说话，画面里这个人也在开口）就是 talk，即使同时在展示商品或换衣服。
+- 没有人对着镜头说话时：换了两套及以上衣服是 outfit，否则是 product。
+- 发型、妆容、首饰、光线、角度的变化不算换衣服。
+
+输出 JSON（不要多余文字）：
+{"type":"outfit|talk|product","faceOnCamera":true,"talkingToCamera":true,"outfitCount":1,"reason":"一句话、20 字以内，写给商家看，比如：画面里有人对着镜头讲解"}`;
+      const user = `对标视频：「${title || ''}」；音乐：${music || '未知'}；时长 ${Number(durationSec || 0).toFixed(1)} 秒。
+语音转写：${speech.present ? '像是有人在说话' : '不像有人在说话'}（${speech.reason || '没判断'}）${speech.text ? `：${String(speech.text).slice(0, 200)}` : ''}
+图依次是：${labels.join('、')}`;
+      return { system, user };
+    },
+  },
+
   analysis: {
     title: 'AI 拆解汇总（钩子、节奏、结构、分镜、为什么火）',
     customerLabel: '看原视频',

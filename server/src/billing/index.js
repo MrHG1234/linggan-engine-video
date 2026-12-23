@@ -109,7 +109,8 @@ export function makeBilling(db, cfg, { onLowBalance = () => {} } = {}) {
     record(e) {
       if (e.reservation) e.reservation.release?.(); // 2026-12-22：消耗在途预留（幂等，S.llm 的 finally 再调也无妨）
       const costYuan = Math.max(0, Number(e.costYuan) || 0);
-      const credits = toCredits(costYuan);
+      // free：平台自己承担的调用（2026-12-23 确认页识别视频类型），成本照记、不扣客户积分
+      const credits = e.free ? 0 : toCredits(costYuan);
       const label = e.label || CUSTOMER_KIND[e.kind] || 'AI 处理';
       return db.tx(() => {
         const cid = newId('cost');

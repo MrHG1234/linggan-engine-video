@@ -321,9 +321,9 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
 
     // —— 成本 ——
     /** 记成本并按规则扣积分；label 是客户在积分明细里看到的说明（不含实现细节） */
-    recordCost(ctx, cost, { kind, note, label, reservation } = {}) {
+    recordCost(ctx, cost, { kind, note, label, reservation, free = false } = {}) {
       if (!cost) return null;
-      const r = billing.record({ accountId: ctx?.job?.account_id, projectId: ctx?.job?.project_id, jobId: ctx?.job?.id, provider: cost.provider, model: cost.model, kind, usage: cost.usage || null, costYuan: cost.yuan || 0, note, label, reservation });
+      const r = billing.record({ accountId: ctx?.job?.account_id, projectId: ctx?.job?.project_id, jobId: ctx?.job?.id, provider: cost.provider, model: cost.model, kind, usage: cost.usage || null, costYuan: cost.yuan || 0, note, label, reservation, free });
       if (r.credits > 0 && ctx?.job?.account_id) S.emit(ctx.job.account_id, { type: 'credits', projectId: ctx.job.project_id, delta: -r.credits });
       return r;
     },
@@ -337,17 +337,18 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
     precheck(p, yuan, what) { return billing.beforeSpend(p.account_id, yuan, what, { projectId: p.id }); },
 
     // —— 模型调用（统一记成本、统一 meta 传给 mock）——
-    async llm(ctx, promptId, params, { model, json = true, meta = {}, images = [], vision = false, temperature, label } = {}) {
+    // free：平台承担（只记成本、不扣客户积分，也不做余额预留），用在确认页这类「还没开始花钱」的环节
+    async llm(ctx, promptId, params, { model, json = true, meta = {}, images = [], vision = false, temperature, label, free = false } = {}) {
       const p = PROMPTS[promptId];
       // 2026-12-22：并发调用改为「预检 + 在途预留」，结束（成功记成本或失败）一律释放，避免同时通过预检后一起扣穿余额/单条上限
       let res = null;
       try {
-        if (ctx?.job?.account_id) res = billing.reserve(ctx.job.account_id, 0.001, p?.customerLabel || '', { projectId: ctx.job.project_id || null });
+        if (ctx?.job?.account_id && !free) res = billing.reserve(ctx.job.account_id, 0.001, p?.customerLabel || '', { projectId: ctx.job.project_id || null });
         const built = p ? p.build(params) : params;
         const prov = vision ? providers.vision : providers.llm;
         const m = model || (vision ? providers.visionModel : cfg.llm.models.analysis);
         const r = await prov.chat({ task: promptId, system: built.system, user: params.__user || built.user || '', images, json, model: m, meta: { ...params, ...meta }, temperature });
-        S.recordCost(ctx, r.cost, { kind: vision ? 'vision' : 'text', note: p?.title || promptId, label: label || p?.customerLabel, reservation: res });
+        S.recordCost(ctx, r.cost, { kind: vision ? 'vision' : 'text', note: p?.title || promptId, label: label || p?.customerLabel, reservation: res, free });
         return json ? r.data : r.text;
       } finally {
         res?.release?.(); // 幂等：record 已消耗或调用抛错/recordCost 报错都在这里释放，不留泄漏

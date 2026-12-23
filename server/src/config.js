@@ -91,6 +91,7 @@ export function loadConfig(overrides = {}) {
     },
     // 导出剪映工程（D98）：跑 server/tools/jianying/make_draft.py 的 Python（装了 pyJianYingDraft；服务器上是 /opt/linggan/pyenv）
     jianying: { python: env('JIANYING_PYTHON', existsSync('/opt/linggan/pyenv/bin/python') ? '/opt/linggan/pyenv/bin/python' : 'python3') },
+    videoTypeAuto: bool('VIDEO_TYPE_AUTO', true), // 确认页自动识别视频类型（D100，平台承担约 1~2 分钱/条）
     trustMode: bool('TRUST_MODE', false),          // 信任模式（后台预留，界面不上）：每段都好了直接合成成片
     autoFinalize: bool('AUTO_FINALIZE', true),      // 每段都好了自动合成成片（默认开；背景音乐要用户选时仍留给用户点按钮）
     retentionDays: int('WORK_RETENTION_DAYS', 15), // 作品在服务器保存天数
@@ -161,6 +162,9 @@ export function loadConfig(overrides = {}) {
       parallel: bool('SEGMENT_PARALLEL', true),
       segmentConcurrency: int('SEGMENT_CONCURRENCY', 3), // 同时生成几段
       outfitWhole: bool('OUTFIT_WHOLE', true), // 卡点变装整条一次生成（2026-12-18 D94）
+      // 商品换物整条一次生成、不分段（2026-12-23 D100）；原片超过 productWholeMaxSec 按镜头切换点切成尽量少的几大段（万相一次最长 45 秒）
+      productWhole: bool('PRODUCT_WHOLE', true),
+      productWholeMaxSec: Math.max(5, Math.min(45, float('PRODUCT_WHOLE_MAX_SEC', 45))),
       speechAi: bool('SPEECH_BY_MODEL_AI', true), // AI 改写的口播也让人物照原片开口说（D95）
       speechChunkMaxSec: float('SPEECH_CHUNK_MAX_SEC', 15), // 12-20 实测：一次生成超过 20 秒口播明显变乱
       // 用自己口播稿的口播作品画面里的字：plan = 生成无字版、系统照原片加字（D98 默认）；model = 交给视频模型画

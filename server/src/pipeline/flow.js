@@ -69,6 +69,21 @@ export function makeFlow(S) {
       }
       return n;
     },
+    /**
+     * 识别视频类型（D100）：只认确认页上选中的那一条、原视频已经存好、还没认过的；同一条对标只排一次。
+     * 不扣积分（平台承担），VIDEO_TYPE_AUTO=off 关掉。
+     */
+    detectVideoType(pid, benchmarkId) {
+      if (S.cfg.videoTypeAuto === false) return null;
+      const p = S.project(pid);
+      const bm = db.get('SELECT item, status FROM benchmarks WHERE id=? AND project_id=?', benchmarkId, pid);
+      if (!bm || bm.status !== 'selected' || p.selected_benchmark_id !== benchmarkId) return null;
+      const it = j(bm.item, {}) || {};
+      if (it.videoTypeAuto?.key || !(it.saved?.key || it.sourceKey)) return null;
+      const ex = activeBenchmark(pid, ['detect_video_type'], benchmarkId);
+      if (ex) return queue.get(ex.id);
+      return queue.enqueue({ type: 'detect_video_type', accountId: p.account_id, projectId: pid, payload: { projectId: pid, benchmarkId }, maxAttempts: 2, idempotencyKey: `vtype:${benchmarkId}` });
+    },
     lookbook: (pid) => start(S.project(pid), 'lookbook'),
     script: (pid) => start(S.project(pid), 'write_script'),
     voice: (pid, payload = {}) => start(S.project(pid), 'voice', payload),
@@ -164,6 +179,11 @@ export function makeFlow(S) {
       if (type === 'plan_keywords' && p.auto_mode && p.state === 'finding') flow.find(pid); // 客户已经选好了就别再开找对标
       // find_benchmarks 之后不自动选：客户点「用这条做」；花钱的生成都在「开始制作」之后（形象预览除外）
       if (type === 'analyze_benchmark') flow.lookbookIfReady(pid);
+      // D100：确认页上选中的原视频存好了 → 识别视频类型（开工以后的由看原视频那一步补认）
+      if ((type === 'fetch_source' || type === 'prefetch_benchmark') && p.state === 'ready') {
+        const pl = typeof job.payload === 'string' ? j(job.payload, {}) : (job.payload || {});
+        if (pl?.benchmarkId) flow.detectVideoType(pid, pl.benchmarkId);
+      }
       if (type === 'write_script') {
         // 只有背景音乐的视频（没人讲话）不排配音：成片只配音乐（2026-12-15）
         if (!narrationOf(p.storyboard).present) ensureNoNarrationScript(S, pid);

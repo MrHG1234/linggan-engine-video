@@ -214,6 +214,8 @@ export function composeHandler(S) {
         const place = []; // 口播作品：每段在成片里的位置（有没有声音都记，字幕花字计划用）
         let cursor = 0;
         let speechFps = 0;
+        let wholeFps = 0; // 整条生成（卡点变装 / 商品换物）：各段统一用模型自己的帧率
+        const wholeTake = !!(p.storyboard?.outfitWhole || p.storyboard?.productWhole);
         for (const s of segs) {
           ctx.progress(0.05 + 0.4 * (s.idx / segs.length), `整理第 ${s.idx + 1}/${segs.length} 段画面`);
           if (speechMode && s.kind === 'tail') {
@@ -243,15 +245,17 @@ export function composeHandler(S) {
           // 之前「24 转 30 帧混合补帧」把其中 3 次的甩动帧弄成重复帧、还一顿一顿的，比原样更差
           let interp = cc.interp || 'mci';
           let fps = 30;
-          if (p.storyboard?.outfitWhole) {
-            fps = Math.round((await probe(local)).fps || 24);
-            local = await cutSegment(local, 0, s.duration, join(dir, `whole_${s.idx}.mp4`), { audio: false });
+          // 商品换物整条生成（D100）同理：模型按原片的动作和节奏生成，按自己的帧率原样出片、只剪到原片长度
+          if (wholeTake) {
+            wholeFps = wholeFps || Math.round((await probe(local)).fps || 24);
+            fps = wholeFps;
+            if (s.kind !== 'tail') local = await cutSegment(local, 0, s.duration, join(dir, `whole_${s.idx}.mp4`), { audio: false });
             interp = 'none';
-            ctx.log(`整条视频原样出片：${fps} 帧，不插帧、不变速`);
+            ctx.log(`${s.kind === 'tail' ? `第 ${s.idx + 1} 段片尾续拍` : '整条视频'}原样出片：${fps} 帧，不插帧、不变速`);
           }
           const i = segs.indexOf(s);
           const target = s.duration + (seams[i - 1] || 0) / 2 + (seams[i] || 0) / 2;
-          const r = await fitClip(local, join(dir, `n_${s.idx}.mp4`), { width: W, height: H, fps, duration: target, interp, maxStretch: p.storyboard?.outfitWhole ? 0 : cc.maxStretch ?? 0.15 });
+          const r = await fitClip(local, join(dir, `n_${s.idx}.mp4`), { width: W, height: H, fps, duration: target, interp, maxStretch: wholeTake ? 0 : cc.maxStretch ?? 0.15 });
           if (r.padSec > 0.05) ctx.warn(`第 ${s.idx + 1} 段生成画面和原段时长差得多，末尾定格补了 ${r.padSec} 秒`);
           clips.push(r.out);
         }

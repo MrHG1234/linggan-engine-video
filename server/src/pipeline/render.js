@@ -18,6 +18,7 @@ import { latestScript } from './script.js';
 import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment } from './texts.js';
 import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash } from './timeline.js';
 import { wholeOutfitRequest } from './outfit-whole.js';
+import { productSlot, wholeProductPrompt } from './product-whole.js';
 import { speechSegPlan, speechScene, speechPersonRefs, speechPrompt } from './speech-plan.js';
 import { eraseBoxesFor } from './text-plan.js';
 
@@ -689,7 +690,12 @@ function tailEngine(S) {
  * 卡点变装整条一次生成（2026-12-18 D94）：一次提交、一个候选；提示词和参考图见 outfit-whole.wholeOutfitRequest。
  * 不交给 skill 改写（提示词就是验收过的写法），不做逐段自动检查（客户在制作页看整条，不满意点「重做」）。
  */
-async function renderWholeOutfit(S, ctx, p, seg, dir, { resolution, quality, fail }) {
+/**
+ * 整条一次生成（卡点变装 D94 / 商品换物 D100 共用）：提交一次 → 轮询 → 下载存好 → （可选）自动检查 → 这一段就绪。
+ * build() 返回 { prompt, images, videoKey?, note, record? }：videoKey 是交给模型的参考视频（默认这一段的原片片段）；
+ * check(localFile, cand) 返回检查结果，不给就不检查（卡点变装看整条效果，由客户判断）。
+ */
+async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, label, build, check = null, summary = '' }) {
   const engine = S.providers.video.get?.('happywan') || S.providers.video.primary;
   const st = ctx.getStep('whole') || { round: Math.max(-1, ...candRows(S, seg.id, quality).map((c) => c.round)) + 1, candId: null };
   const save = () => ctx.setStep('whole', st);
@@ -700,8 +706,7 @@ async function renderWholeOutfit(S, ctx, p, seg, dir, { resolution, quality, fai
   if (!st.candId) {
     if (S.project(p.id).settings.paused) { setSeg(S, seg.id, { status: 'paused' }); ctx.waitFor('paused'); }
     let req;
-    try { req = await wholeOutfitRequest(S, p, seg); } catch (e) { fail(e.message); throw e; }
-    const prompt = [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n');
+    try { req = await build(engine); } catch (e) { if (e?.code !== ERR.INSUFFICIENT_CREDITS && e?.code !== ERR.CREDIT_CAP) fail(e.message); throw e; }
     const yuan = engine.estimateYuan(gen, resolution);
     try { S.precheck(p, yuan, '整条视频'); }
     catch (e) {
@@ -710,14 +715,15 @@ async function renderWholeOutfit(S, ctx, p, seg, dir, { resolution, quality, fai
     }
     const cid = newId('cand');
     S.db.run('INSERT INTO candidates(id,segment_id,project_id,round,slot,provider,status,created_at,updated_at,quality,source_candidate_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)', cid, seg.id, p.id, st.round, 0, engine.name, 'queued', now(), now(), quality, null);
-    const videoUrl = await S.modelUrl(seg.clip_key);
-    const localVideo = S.storage.kind === 'local' ? S.storage.pathOf(seg.clip_key) : null;
-    const r = await engine.submit({ prompt, videoUrl, images: req.images, resolution, durationSec: gen, meta: { localVideo, segmentIndex: seg.idx, durationSec: gen, slot: 0, round: 0 } });
-    const charge = S.recordCost(ctx, { provider: engine.name, model: engine.label, yuan, usage: { seconds: gen, resolution } }, { kind: 'video', note: `整条生成 r${st.round}`, label: '整条视频（卡点变装）' });
-    setCand(S, cid, { status: 'running', remote_task_id: r.taskId, cost_id: charge?.costId || null, cost_yuan: yuan, request: { engine: engine.name, prompt, images: req.images.length, durationSec: gen, resolution, whole: true } });
+    const refKey = req.videoKey || seg.clip_key;
+    const videoUrl = await S.modelUrl(refKey);
+    const localVideo = S.storage.kind === 'local' ? S.storage.pathOf(refKey) : null;
+    const r = await engine.submit({ prompt: req.prompt, videoUrl, images: req.images, resolution, durationSec: gen, meta: { localVideo, segmentIndex: seg.idx, durationSec: gen, slot: 0, round: 0 } });
+    const charge = S.recordCost(ctx, { provider: engine.name, model: engine.label, yuan, usage: { seconds: gen, resolution } }, { kind: 'video', note: `整条生成 r${st.round}`, label });
+    setCand(S, cid, { status: 'running', remote_task_id: r.taskId, cost_id: charge?.costId || null, cost_yuan: yuan, request: { engine: engine.name, prompt: req.prompt, images: req.images.length, durationSec: gen, resolution, whole: true, ...(req.record || {}) } });
     { const lm = S.project(p.id).look_map; if (lm && !lm.lockedAt) S.updateProject(p.id, { look_map: { ...lm, lockedAt: now() } }); }
     st.candId = cid; save();
-    ctx.log(`整条视频已开始生成（${gen} 秒，${req.images.length} 张定妆照）`);
+    ctx.log(`整条视频已开始生成（${gen} 秒，${req.note}）`);
   }
   const c = candRows(S, seg.id, quality).find((x) => x.id === st.candId);
   const eng = (c.provider && S.providers.video.get(c.provider)) || engine;
@@ -732,7 +738,7 @@ async function renderWholeOutfit(S, ctx, p, seg, dir, { resolution, quality, fai
     fail('整条视频没生成出来，积分已退回；可以点「重做这段」再试');
     throw new AppError(ERR.PROVIDER_ERROR, `整条生成失败：${r.error?.message || ''}`);
   }
-  const base = `${S.keyPrefix(p.account_id, p.id)}/render/whole_r${st.round}`;
+  const base = `${S.keyPrefix(p.account_id, p.id)}/render/whole${seg.idx ? `_s${seg.idx}` : ''}_r${st.round}`;
   const local = join(dir, `${c.id}.mp4`);
   writeFileSync(local, await fetchBuffer(r.videoUrl));
   await S.putFile(`${base}.mp4`, local);
@@ -740,13 +746,78 @@ async function renderWholeOutfit(S, ctx, p, seg, dir, { resolution, quality, fai
   await S.putFile(`${base}_last.jpg`, lf);
   const th = await extractFrame(local, Math.min(5, seg.duration / 2), join(dir, `${c.id}_thumb.jpg`), { width: 360 });
   await S.putFile(`${base}_thumb.jpg`, th);
-  const qc = { score: 1, issues: [], summary: '卡点变装整条一次生成（看整条效果，不满意点「重做这段」）' };
-  setCand(S, c.id, { status: 'succeeded', video_key: `${base}.mp4`, last_frame_key: `${base}_last.jpg`, thumb_key: `${base}_thumb.jpg`, qc, score: qc.score });
+  let qc = { score: 1, issues: [], summary };
+  if (check) {
+    ctx.progress(0.7, '整条视频生成好了，正在自动检查');
+    try { qc = await check(local, c); }
+    catch (e) {
+      if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP) throw e;
+      ctx.warn(`自动检查没完成（交给你判断）：${e.message}`); qc = { score: 0.6, issues: [], summary: '自动检查没完成，请你看一下' };
+    }
+  }
+  setCand(S, c.id, { status: 'succeeded', video_key: `${base}.mp4`, last_frame_key: `${base}_last.jpg`, thumb_key: `${base}_thumb.jpg`, qc, score: qc.score, request: { ...(c.request || {}), usage: r.usage || null } });
   await postprocessCandidate(S, ctx, p, seg, candRows(S, seg.id, quality).find((x) => x.id === c.id), dir);
   setSeg(S, seg.id, { status: 'preview_ready', chosen_candidate_id: c.id, approved: 1, redo: 0, error: null });
   S.emit(p.account_id, { type: 'segment', projectId: p.id, segmentId: seg.id });
-  ctx.log('整条视频好了');
+  ctx.log(check ? `整条视频好了（自动检查 ${Math.round(qc.score * 100)} 分：${qc.summary || ''}）` : '整条视频好了');
   return { chosen: c.id, whole: true };
+}
+
+/** 卡点变装：参考原片 + 每套一张定妆照（D94） */
+function renderWholeOutfit(S, ctx, p, seg, dir, opts) {
+  return renderWhole(S, ctx, p, seg, dir, {
+    ...opts, label: '整条视频（卡点变装）', summary: '卡点变装整条一次生成（看整条效果，不满意点「重做这段」）',
+    build: async () => {
+      const req = await wholeOutfitRequest(S, p, seg);
+      return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照` };
+    },
+  });
+}
+
+/**
+ * 商品换物：参考原片（擦过字）+ 客户人物照片 → 产品图 → 背景图，整条一次生成（D100）。
+ * 发给 HappyWan 的图都是公网地址，草稿里的 @图片N 编号和实际发出去的顺序一致；提示词按固定结构直接提交（不交给 skill 改写）。
+ */
+async function wholeProductRequest(S, ctx, p, seg, dir, engine) {
+  const fresh = S.project(p.id);
+  const products = await productRefs(S, fresh, dir, 4, seg);
+  const prodImgs = await fallbackImages(S, products, null, null);
+  const person = await personRefs(S, ctx, fresh, dir);
+  const personPhotos = person.portrait && person.mode !== 'none' ? await portraitPhotoUrls(S, person.portrait) : [];
+  // 背景：客户选的背景图 > 第 1 大段做出来的新背景（超过 45 秒切成几大段时，各段背景统一）> 按设置（默认相近场景）
+  let scene = sceneAsset(S, fresh);
+  if (!scene && ctx.payload.sceneKey) scene = { key: ctx.payload.sceneKey, label: '背景参考图（第 1 段的新背景）' };
+  const sceneImgs = [];
+  if (scene?.key) { try { sceneImgs.push({ url: await S.modelUrl(scene.key), label: scene.label || '背景参考图' }); } catch (_) {} }
+  const images = [...personPhotos, ...prodImgs, ...sceneImgs];
+  const lab = (i) => engine.refLabel(i);
+  const name = fresh.product?.name || '';
+  const { slot, follow } = productSlot(name, fresh.industry);
+  const textLine = textModeOf(S, fresh) === 'model' ? `文字：${modelTextPrompt(textsInSegment(fresh.settings.textContract || [], seg))}` : '';
+  const extra = [fresh.settings.extraAll, sceneImgs.length ? '' : fresh.settings.sceneNote, seg.extra_prompt].filter(Boolean).join('；');
+  const prompt = wholeProductPrompt({
+    V: engine.videoLabel || '@视频1', name, slot, follow,
+    productLabels: prodImgs.map((_, i) => lab(personPhotos.length + i)),
+    personLabels: personPhotos.map((_, i) => lab(i)),
+    personText: !personPhotos.length && person.mode === 'text' ? person.text : '',
+    sceneLabel: sceneImgs.length ? lab(personPhotos.length + prodImgs.length) : '',
+    sceneMode: sceneModeOf(S, fresh), textLine, extra,
+  });
+  // 参考视频：和分段做法一样先擦掉原片的字（系统合成时再照原片加），帧率超 60 的先降下来
+  const clean = await ensureMaskedClip(S, ctx, fresh, seg, 'none', dir);
+  const videoKey = await ensureModelSafeClip(S, ctx, fresh, seg, clean, dir);
+  const note = [`${prodImgs.length} 张产品图`, personPhotos.length ? `${personPhotos.length} 张人物照片` : '', sceneImgs.length ? '1 张背景图' : ''].filter(Boolean).join('、');
+  return { prompt, images, videoKey, note, record: { refKey: videoKey, productWhole: true }, person };
+}
+
+function renderWholeProduct(S, ctx, p, seg, dir, opts) {
+  let person = null;
+  return renderWhole(S, ctx, p, seg, dir, {
+    ...opts, label: '整条视频（商品换物）',
+    build: async (engine) => { const req = await wholeProductRequest(S, ctx, p, seg, dir, engine); person = req.person; return req; },
+    // 和分段一样自动检查产品像不像（只提示、不自动重做）；轮询回来时没有现成的人物参考就重新取一次
+    check: async (local, c) => runQc(S, ctx, S.project(p.id), c, local, dir, person || await personRefs(S, ctx, S.project(p.id), dir), seg),
+  });
 }
 
 async function renderTailSegment(S, ctx, p, seg, dir, { resolution, quality, fail }) {
@@ -874,6 +945,8 @@ export function renderSegmentHandler(S) {
         if (seg.kind === 'tail') return await renderTailSegment(S, ctx, p, seg, dir, { resolution, quality, fail });
         // 卡点变装：整条一次生成（参考原片 + 每套一张定妆照）
         if (S.project(p.id).storyboard?.outfitWhole) return await renderWholeOutfit(S, ctx, S.project(p.id), seg, dir, { resolution, quality, fail });
+        // 商品换物：整条（超过 45 秒是每一大段）一次生成（D100）
+        if (S.project(p.id).storyboard?.productWhole) return await renderWholeProduct(S, ctx, S.project(p.id), seg, dir, { resolution, quality, fail });
         // 口播作品（2026-12-18）：让人物照原片开口说新稿子，直接用能「按提示词说话、声音照参考视频」的 HappyWan
         const speechMode = speechByModel(S, p);
         const hwSpeech = speechMode && S.providers.video.get?.('happywan')?.supportsSpeech ? S.providers.video.get('happywan') : null;
@@ -1234,6 +1307,11 @@ export function renderHandler(S) {
         return { n: todo.length };
       });
       await ctx.step('contracts', async () => {
+        // 商品换物整条生成（D100）：提示词是固定结构，不用再逐段让 AI 写替换要求（以前写了也只存档、不发给视频模型）
+        if (p.storyboard.productWhole) {
+          for (const s of all) setSeg(S, s.id, { contract: { change: '整条一次把原视频里的产品换成你选的产品' } });
+          return true;
+        }
         ctx.progress(0.03, 'AI 为每一段写好替换要求');
         const person = await personRefs(S, ctx, p, S.tmpDir('c'));
         const data = await S.llm(ctx, 'segmentContract', { productName: p.product?.name || '产品', hasProductRefs: !!p.product?.assetIds?.length, immutable: p.product?.immutable, hasPerson: person.mode !== 'none', personText: person.text, hasSceneRef: !!sceneAsset(S, p), sceneKeep: sceneModeOf(S, p) === 'keep', styleAnchor: p.storyboard.styleAnchor || p.storyboard.analysis?.styleAnchor, brief: p.brief,

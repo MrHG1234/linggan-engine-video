@@ -192,6 +192,19 @@
 .confirm2-lrow { flex-wrap: nowrap; }
 .confirm2-lrow .sm { flex: 1 1 auto; min-width: 0; }
 .confirm2-lrow .btn { flex: none; }
+/* 09b 左栏这一行撑满栏宽（2026-12-23）：左栏 align-items:flex-start，这一行原来按标题全文撑宽，
+   超出 300px 的部分被左栏 overflow 裁掉 → 「去抖音看原视频」被遮住、标题也不省略 */
+.confirm2-l > .confirm2-lrow { align-self: stretch; width: 100%; }
+/* 窗口很窄：左右两栏上下排，按钮换到标题下一行 */
+@media (max-width: 760px) {
+  .confirm2 { grid-template-columns: minmax(0, 1fr); height: auto; overflow: visible; }
+  .confirm2-cover { width: 100%; max-width: 300px; }
+  .confirm2-lrow { flex-wrap: wrap; }
+  .confirm2-lrow .sm { flex-basis: 100%; }
+}
+/* 09b 视频类型：系统识别的说明 + 卡片上的「系统识别」小标签（D100） */
+.vt-hint { margin-top: 3px; line-height: 1.6; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vt-auto { margin-left: auto; font-size: 11px; line-height: 1.5; padding: 0 6px; border-radius: 999px; color: var(--lav); background: rgba(124, 108, 255, .14); border: 1px solid rgba(124, 108, 255, .35); white-space: nowrap; }
 
 /* 断网横幅 */
 .net-bar { position: fixed; left: 50%; top: 8px; transform: translateX(-50%); z-index: 90; padding: 7px 16px; border-radius: 999px; background: rgba(255, 200, 92, .14); border: 1px solid rgba(255, 200, 92, .5); color: var(--gold); font-size: 12.5px; }

@@ -48,7 +48,7 @@ export function scrub(text) {
 
 /** 任务类型 → 客户看到的名字 */
 export const CUSTOMER_JOB_LABELS = {
-  recognize_asset: '识别素材',
+  recognize_asset: '识别素材', detect_video_type: '识别视频类型',
   plan_keywords: '准备找爆款', find_benchmarks: '找爆款', fetch_source: '准备原视频', prefetch_benchmark: '准备原视频', analyze_benchmark: '看原视频', lookbook: '形象预览', styling: '定妆照', portrait: '本人认证', voice_clone: '声音定制',
   write_script: '写文案', voice: '配音', render: '分段制作', render_segment: '做一段', segment_post: '对口型', make: '制作', finalize: '合成成片', compose: '合成成片',
   retention: '作品保存提醒', save_local: '存到本地',

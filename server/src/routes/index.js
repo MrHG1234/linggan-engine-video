@@ -31,6 +31,7 @@ import { portraitRow, prepareSelfie, sceneAsset, noLooks } from '../pipeline/ass
 import { customScriptOf, textModeOf, speechByModel } from '../pipeline/timeline.js';
 import { JOB_LABELS } from '../pipeline/index.js';
 import { stylingView } from '../pipeline/outfit-whole.js';
+import { VIDEO_TYPE_LABELS } from '../pipeline/video-type.js';
 import { mimeOf } from '../providers/storage/index.js';
 
 const COOKIE = 'lj_session';
@@ -968,6 +969,8 @@ export async function projectView(S, pid) {
     if (saved.status === 'ready' && sv.coverKey) { try { saved.coverUrl = await S.url(sv.coverKey); } catch (_) {} }
     const comments = Array.isArray(it.commentSample) ? it.commentSample.slice(0, 3) : [];
     return { id: b.id, rank: b.rank, status: b.status, label: sw >= 0.6 ? '好上手' : '稍复杂', reason: scrub(b.reason), saved, outfitHint: outfitHint(it).likely,
+      // D100：系统识别的视频类型（确认页自动选好，用户可以改）
+      videoTypeAuto: it.videoTypeAuto?.key ? { key: it.videoTypeAuto.key, label: VIDEO_TYPE_LABELS[it.videoTypeAuto.key] || '', reason: scrub(it.videoTypeAuto.reason || '') } : null,
       item: { id: it.id, title: it.title || it.desc || '', cover: it.cover, durationSec: it.durationSec, stats: { likes: it.stats?.likes, comments: it.stats?.comments, collects: it.stats?.collects }, author: { nickname: it.author?.nickname || null, followers: it.author?.followers ?? null, avatar: it.author?.avatar || null }, createTime: it.createTime || null, music: it.music?.title ? { title: it.music.title } : null, commentSample: comments, url: it.url } };
   }));
   let storyboard = null;
@@ -1008,7 +1011,7 @@ export async function projectView(S, pid) {
   const person = p.person?.portraitId ? await portraitView(S, p.person.portraitId) : null;
   const fp = p.settings.findProgress;
   return {
-    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, videoType: p.settings?.videoType || '', briefRaw: p.briefRaw || '', mentions: p.mentions,
+    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, videoType: p.settings?.videoType || '', videoTypeBy: p.settings?.videoTypeBy || null, videoTypeDetecting: !!(p.state === 'ready' && p.selected_benchmark_id && S.flow.activeBenchmark?.(pid, ['detect_video_type'], p.selected_benchmark_id)), briefRaw: p.briefRaw || '', mentions: p.mentions,
     readyCount: segments.filter((x) => x.status === 'preview_ready').length, expiresAt: p.expires_at, startedAt: p.started_at,
     id: p.id, name: p.name, industry: p.industry, goal: p.goal, goalInfo: { short: goalOf(p.goal).short, cta: goalOf(p.goal).cta }, brief: p.brief, platform: p.platform, stage: p.stage, autoMode: !!p.auto_mode,
     findProgress: fp ? { status: fp.status, text: scrub(fp.text), picked: fp.picked || 0, target: fp.target || 5, seen: fp.seen || 0, jobId: fp.jobId, updatedAt: fp.updatedAt, autoContinue: fp.autoContinue, risk: fp.risk ? { ...fp.risk, reason: scrub(fp.risk.reason) } : null } : null, findFeedback: scrub(p.find_feedback), settings: { bgm: p.settings.bgm, subtitles: p.settings.subtitles, voiceId: p.settings.voiceId, voiceSpeed: p.settings.voiceSpeed, extraAll: p.settings.extraAll },

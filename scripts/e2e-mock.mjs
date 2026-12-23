@@ -434,11 +434,13 @@ try {
   {
     const vz = await api(`/api/projects/${p.id}/again`, { method: 'POST' });
     const vid = vz.projectId;
-    db.run("UPDATE benchmarks SET item=json_set(item, '$.title', '一秒卡点变装 #ootd') WHERE project_id=?", vid);
+    // 假装换成一条变装视频：「再做一条」复制过来的类型识别结果（上一条认出的口播）也一并去掉，让系统按这条重新认
+    db.run("UPDATE benchmarks SET item=json_remove(json_set(item, '$.title', '一秒卡点变装 #ootd'), '$.videoTypeAuto') WHERE project_id=?", vid);
     let v = await proj(vid);
     if (!v.benchmarks.find((b) => b.id === v.selectedBenchmarkId)?.outfitHint) throw new Error('确认页应提示「像是换装视频」');
     const pb = (await api('/api/products', { method: 'POST', body: { name: '黑色吊带裙', sellingPoint: '垂坠显瘦', immutable: '纯黑', assetIds: pa.map((a) => a.id) } })).product;
-    await api(`/api/projects/${vid}/start`, { method: 'POST', body: { brief: `穿这件 @[和田玉手镯](product:${product.id})` } });
+    // D100：确认页上这条认成 / 选成「卡点变装」（这里只改了库里的标题，开工下载时模拟平台会把原标题写回去，所以显式带上类型）
+    await api(`/api/projects/${vid}/start`, { method: 'POST', body: { brief: `穿这件 @[和田玉手镯](product:${product.id})`, videoType: 'outfit' } });
     v = await until('变装：看完原视频停下来等补产品', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); return x.looks?.waiting && x; }, 300000);
     if (v.looks.items.length !== 2 || v.looks.need !== 2 || v.looks.have !== 1) throw new Error(`应识别出 2 套、需要 2 件、已选 1 件：${JSON.stringify({ n: v.looks.items.length, need: v.looks.need, have: v.looks.have })}`);
     const vidCost = () => db.get("SELECT COUNT(*) n FROM cost_ledger WHERE project_id=? AND kind='video'", vid).n;

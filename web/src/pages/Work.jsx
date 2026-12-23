@@ -85,14 +85,18 @@ function Confirm({ p, reload }) {
   const [gaveUp, setGaveUp] = useState(false); // 存了 3 次都没成：不再给「过会儿再试」，开始做时会重新下载
   const saved = bm?.saved?.status || 'none';
   const parsing = saved === 'none' || saved === 'downloading';
-  // 视频类型三选一：选了会更快，不选也行；点一下立刻存
+  // 视频类型三选一（D100）：原视频存好后系统自动识别并选好，用户点了就以用户为准；点一下立刻存
+  const auto = bm?.videoTypeAuto || null;
+  const detecting = !!p.videoTypeDetecting || (parsing && !auto);
   const [vt, setVtState] = useState(p.videoType || '');
   const vtRef = useRef(p.videoType || '');
   const vtSeq = useRef(0);
   const setVt = (v) => { vtRef.current = v; setVtState(v); };
+  const shownVt = vt || auto?.key || '';
   const chooseVt = async (key) => {
     const prev = vtRef.current;
-    const next = prev === key ? '' : key;
+    // 系统已经选好一个时，点卡片就是改选（不会变成「都不选」）；还没识别出来时再点一次可以取消
+    const next = auto ? key : prev === key ? '' : key;
     const seq = ++vtSeq.current;
     setVt(next);
     try { await put(`/api/projects/${p.id}/video-type`, { videoType: next }); }
@@ -108,7 +112,8 @@ function Confirm({ p, reload }) {
   const len = briefText(brief).length;
   // 变装视频的免费提示（只看标题 / 话题 / 音乐名）：@ 的产品不到 2 件时提醒一下，不拦「就按这个做」
   const prodCount = new Set([...String(brief || '').matchAll(/\]\(product:([\w:.-]+)\)/g)].map((m) => m[1])).size;
-  const outfitTip = !!bm?.outfitHint && prodCount < 2;
+  // 已经定成口播 / 商品换物（系统识别或用户选的）就不再提示像换装
+  const outfitTip = !!bm?.outfitHint && prodCount < 2 && (!shownVt || shownVt === 'outfit');
   const cap = saved === 'ready' ? '原视频已经存好，开始做时直接用，不用再下载'
     : saved === 'failed' ? '这条原视频暂时打不开：可能被作者删了或设成了私密。还没开始花积分，建议换一条。'
       : '正在把原视频存下来，存好后开始做时直接用';
@@ -141,16 +146,24 @@ function Confirm({ p, reload }) {
         <div className="h3">确认一下要求</div>
         <div className="xs muted">要改就写一句，打 @ 选产品 / 人物 / 声音；不改就按这个做。</div>
         <div>
-          <div className="sm" style={{ fontWeight: 600 }}>先选这条对标的视频类型（选了会更快，不选也行）</div>
+          <div className="sm" style={{ fontWeight: 600 }}>这条对标的视频类型</div>
+          <div className="xs faint vt-hint">
+            {auto && !vt ? <>系统识别为「{auto.label}」{auto.reason ? `：${auto.reason}` : ''}，不对可以点一下改</>
+              : auto && vt && vt !== auto.key ? <>你改成了「{VIDEO_TYPES.find((x) => x.key === vt)?.label}」（系统识别的是「{auto.label}」）</>
+                : vt ? '按你选的类型做'
+                  : detecting ? <><span className="spinner" style={{ width: 12, height: 12 }} />原视频存好后系统会自动识别，也可以先自己选</>
+                    : '选了会更快，不选也行'}
+          </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, marginTop: 8 }}>
             {VIDEO_TYPES.map((v) => {
-              const on = vt === v.key;
+              const on = shownVt === v.key;
               return (
                 <button key={v.key} type="button" aria-pressed={on} onClick={() => chooseVt(v.key)}
                   style={{ textAlign: 'left', padding: '10px 12px', borderRadius: 12, cursor: 'pointer', background: on ? 'rgba(124,108,255,.18)' : 'rgba(255,255,255,.03)', border: `1px solid ${on ? 'rgba(124,108,255,.75)' : 'var(--border)'}`, color: 'var(--text)' }}>
-                  <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-                    <b className="sm">{v.label}</b>
+                  <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <b className="sm" style={{ whiteSpace: 'nowrap' }}>{v.label}</b>
                     {on && <Check size={14} style={{ color: 'var(--lav)' }} />}
+                    {auto?.key === v.key && <span className="vt-auto">系统识别</span>}
                   </div>
                   <div className="xs faint" style={{ marginTop: 3, lineHeight: 1.5 }}>{v.desc}</div>
                 </button>
@@ -175,14 +188,16 @@ function Confirm({ p, reload }) {
           <span className="xs">原视频可能换了好几套衣服。可以在上面按出场顺序 @ 好几件产品；开始后会看清楚换了几套，不够会提醒你补。</span>
         </div>}
         {p.scriptPlan && <ScriptPlanTip sp={p.scriptPlan} />}
-        <div className="xs muted">确认后开始：先看原视频，再写文案、配音，一段一段做出来。</div>
+        <div className="xs muted">{shownVt === 'product' ? '确认后开始：先看原视频，再把整条视频里的产品一次换好，不分段。'
+          : shownVt === 'outfit' ? '确认后开始：先看原视频、认清换了几套衣服，再按套换成你的产品。'
+            : '确认后开始：先看原视频，再写文案、配音，一段一段做出来。'}</div>
         <div className="confirm2-foot">
           <span className="xs faint">这一步不扣积分；开始做以后按实际用量扣</span>
           <div className="row" style={{ gap: 10 }}>
             <AsyncButton size="lg" onClick={async () => { await post(`/api/projects/${p.id}/unuse`); reload(); }}>换一条</AsyncButton>
             <AsyncButton variant="primary" size="lg" onClick={async () => {
               clearTimeout(saveT.current);
-              try { await post(`/api/projects/${p.id}/start`, { brief, videoType: vtRef.current }); reload(); }
+              try { await post(`/api/projects/${p.id}/start`, { brief, videoType: vtRef.current || auto?.key || '' }); reload(); }
               catch (e) { if (e.code === 'INSUFFICIENT_CREDITS' || e.status === 402) { setPay(true); toast({ kind: 'warning', title: '积分不够，充值后再开始' }); } else toastError(e); }
             }}>就按这个做</AsyncButton>
           </div>

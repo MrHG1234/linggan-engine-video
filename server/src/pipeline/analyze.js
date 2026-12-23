@@ -8,8 +8,10 @@ import { NonRetryableError, CancelledError } from '../queue/index.js';
 import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround } from './texts.js';
 import { recordOverlays } from './text-plan.js';
 import { patchBenchmarkItem, stripAgentItem, ownKey } from './fetch-source.js';
-import { analysisTimeline } from './timeline.js';
+import { analysisTimeline, talkingHead } from './timeline.js';
 import { isBeatOutfit } from './outfit-whole.js';
+import { planProductChunks } from './product-whole.js';
+import { detectVideoTypeCore, saveVideoTypeAuto, VIDEO_TYPE_LABELS } from './video-type.js';
 
 const FRAME_LABEL = { first: '首帧(first)', mid: '中间帧(mid)', last: '尾帧(last)' };
 
@@ -476,6 +478,31 @@ export function makeSharedSource(S) {
   };
 }
 
+/**
+ * D100：这条作品按哪一类做 —— 用户点过的 > 确认页识别好的 > 这里当场识别（复用已经转好的文字，平台承担，不扣积分）。
+ * 认不出来返回 key=''，后面照以前的做法（不按类型区分）。
+ */
+async function resolveVideoType(S, ctx, { p, bm, sentences, meta, sourceKey, srcFile }) {
+  const cur = S.project(p.id).settings || {};
+  if (cur.videoType) return { key: cur.videoType, by: cur.videoTypeBy || 'user' };
+  if (S.cfg.videoTypeAuto === false) return { key: '', by: null };
+  const it = j(S.db.get('SELECT item FROM benchmarks WHERE id=?', bm.id)?.item, {}) || {};
+  let r = it.videoTypeAuto?.key ? it.videoTypeAuto : null;
+  if (!r) {
+    try {
+      r = await detectVideoTypeCore(S, ctx, { item: it, srcFile, key: sourceKey, sentences, durationSec: meta.duration, hasAudio: meta.hasAudio });
+      saveVideoTypeAuto(S, bm.id, r);
+    } catch (e) {
+      if (e?.code === ERR.CANCELLED) throw e;
+      ctx.warn(`视频类型没认出来，按以前的做法：${e.message}`);
+      return { key: '', by: null };
+    }
+  }
+  S.patchSettings(p.id, { videoType: r.key, videoTypeBy: 'auto' });
+  ctx.log(`视频类型：系统认出是「${VIDEO_TYPE_LABELS[r.key] || r.key}」（${r.reason || ''}）`);
+  return { key: r.key, by: 'auto', reason: r.reason || '' };
+}
+
 export function analyzeHandler(S) {
   return {
     concurrency: 3,
@@ -580,6 +607,9 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 2.1 到底有没有人说话（只有背景音乐的视频也会被 ASR 糊出一句）：先按规则判一次，AI 拆解后再复核
       const speechDet = speechVerdict(sentences, meta.duration, { hasAudio: meta.hasAudio });
       ctx.log(`口播判断：${speechDet.present ? '有口播' : '没有口播'}（${speechDet.reason}）`);
+      // 2.2 视频类型（D100）：用户没选、确认页也还没认完的，这里在后台补认一次（和后面的看图同时跑，看穿搭之前收）
+      const vtypeJob = onceStep(ctx, 'videoType', async () => resolveVideoType(S, ctx, { p, bm, sentences, meta, sourceKey: manifest.sourceKey, srcFile: await shared.getOrNull(manifest.sourceKey) }));
+      vtypeJob.catch(() => {});
 
       // 4.4 口播长度适配（2026-12-17）：客户 @文案 了自己的口播稿 → 按 5 字/秒估多长；
       //     比原片短很多就按句截取原片前段，只分段、只生成这一段（截点之后不看、不切、不花钱）；
@@ -721,7 +751,8 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
           return null;
         } finally { S.rmTmp(dir); }
       });
-      const looks0 = ctx.step('looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: p.settings?.videoType || '' }));
+      // 视频类型（D100）在看穿搭之前收：用户没选的用系统识别的（变装以外的类型跳过看穿搭）
+      const looks0 = ctx.step('looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: (await vtypeJob)?.key || '' }));
       const [spans, styleRes, looksRes] = await Promise.all([spansApplied, styleData, looks0]);
       // 换装点对齐到原片真实的转场帧（不花钱，ffmpeg 量帧差）：整条生成时模型照提示词里的时间换装，时间要准到帧
       let looks = await ctx.step('looks_snap', async () => snapLooks(S, ctx, looksRes, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
@@ -736,6 +767,15 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       ctx.progress(0.9, '正在整理原视频的钩子、节奏、结构');
       const analysis = await ctx.step('analysis', () => S.llm(ctx, 'analysis', { goal: p.goal, item: { ...item, ...(manifest.item || {}) }, shots, transcript: sentences, durationSec: meta.duration, speechDet, looks: looks.detected ? looks : null }, { model: S.cfg.llm.models.analysis }));
 
+      // 4.4.1 商品换物整条一次生成（D100）：选了 / 认成商品换物、原片没人对着镜头说话、也不是用自己的口播稿 → 不分段
+      //       （有人对着镜头说话的照口播分段：一次生成超过 15~20 秒口播会乱）
+      const vt = await vtypeJob;
+      const speechNow = timeline ? { present: true } : combineSpeech(speechDet, analysis?.narration);
+      const talkingNow = !!timeline || talkingHead({ narration: { present: speechNow.present }, shots });
+      const productWhole = vt?.key === 'product' && !outfitWhole && !timeline && !talkingNow && S.cfg.video?.productWhole !== false;
+      if (productWhole) ctx.log(`商品换物：整条一次生成（${meta.duration.toFixed(1)} 秒），不按内容分段`);
+      else if (vt?.key === 'product' && talkingNow && !outfitWhole) ctx.log('选的是商品换物，但原片有人对着镜头说话：按口播分段做');
+
       // 4.5 按 AI 认定的段落边界切生成段（这是分段真正该发生的地方）
       // 旧顺序是「先按 5 秒机械切段 → 再让 AI 看」，单镜头视频会被均分成一堆一模一样的小段，
       // 每段拿到的画面和编辑指令都重复。正确顺序是「AI 先看懂全文 → 由内容决定边界 → 再切物理片段」。
@@ -748,10 +788,11 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         const hardCuts = looks.detected ? looks.changes.map((c) => c.at).filter((t) => t < useLen) : [];
         let plan = outfitWhole
           ? [{ start: 0, end: useLen, duration: useLen, shotIndexes: shotsUse.map((x) => x.index), part: '卡点变装（整条一次生成）' }]
+          : productWhole ? planProductChunks(shotsUse, useLen, { maxSec: S.cfg.video?.productWholeMaxSec ?? 45, minSec: S.cfg.video?.minGenSec ?? 2 })
           : planSemanticSegments(shotsUse, { parts, sentences: sentUse, total: useLen, max: SEMANTIC_MAX_SEC, min: SEMANTIC_MIN_SEC, hardCuts });
         // 口播作品（D95）：分段边界吸附到句子之间的停顿，不在一句话中间切（参考视频里不能带着下一句的开头）
         const speech0 = timeline ? { present: true } : combineSpeech(speechDet, analysis?.narration);
-        if (!outfitWhole && speech0.present && sentUse.length > 1 && plan.length > 1) {
+        if (!outfitWhole && !productWhole && speech0.present && sentUse.length > 1 && plan.length > 1) {
           const before = plan.map((x) => `${x.start.toFixed(1)}-${x.end.toFixed(1)}`).join(' ');
           plan = snapSegmentsToSentences(plan, sentUse, { minSec: S.cfg.video?.minGenSec ?? 2, total: useLen, hardCuts });
           const after = plan.map((x) => `${x.start.toFixed(1)}-${x.end.toFixed(1)}`).join(' ');
@@ -867,6 +908,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         narration: { present: speech.present, reason: speech.reason, by: speech.by, coverage: speech.coverage ?? null, sentences: speech.sentences ?? sentences.length, charsPerSec: speech.charsPerSec ?? null },
         shots, analysis, segments, looks,
         ...(outfitWhole ? { outfitWhole: true } : {}),
+        ...(productWhole ? { productWhole: true } : {}),
         ...(timeline ? { timeline } : {}),
         ...(overlays ? { overlays } : {}),
         // 全片统一的风格锚：画质/剪辑气质/文字样式；旧的 4 个词（色调/光线/构图/氛围）作兜底

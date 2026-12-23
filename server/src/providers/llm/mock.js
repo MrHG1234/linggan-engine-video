@@ -238,6 +238,13 @@ const generators = {
     };
   },
 
+  // 识别视频类型（D100）：标题像换装 → 卡点变装；转写像在说话 → 出镜口播；其他 → 商品换物
+  videoTypeDetect(meta) {
+    if (/变装|换装/.test(String(meta.title || ''))) return { type: 'outfit', faceOnCamera: true, talkingToCamera: false, outfitCount: 2, reason: '画面里换了两套衣服' };
+    if (meta.speech?.present) return { type: 'talk', faceOnCamera: true, talkingToCamera: true, outfitCount: 1, reason: '画面里有人对着镜头讲解' };
+    return { type: 'product', faceOnCamera: false, talkingToCamera: false, outfitCount: 1, reason: '没人说话，以展示产品为主' };
+  },
+
   // 看穿搭：标题里有「变装 / 换装」的对标 → 前一半帧是第 1 套、后一半是第 2 套；其他一律「只有一套」
   looks(meta) {
     const frames = Array.isArray(meta.frames) ? meta.frames : [];

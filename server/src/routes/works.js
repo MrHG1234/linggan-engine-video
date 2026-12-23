@@ -342,7 +342,8 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     // L5：只有确认页（ready + selected）才允许预下载
     if (p.state !== 'ready' || bm.status !== 'selected') throw bad('先选好用哪一条，再存原视频');
     const item = j(bm.item, {});
-    if (item.saved?.key) return { saved: { status: 'ready' } };
+    // D100：原视频已经存好（后台预取过 / 手动上传的）→ 直接排上识别视频类型（幂等，不扣积分）
+    if (item.saved?.key || item.sourceKey) { S.flow.detectVideoType?.(p.id, bm.id); return { saved: { status: 'ready' } }; }
     const job = S.flow.activeBenchmark?.(p.id, ['fetch_source', 'prefetch_benchmark'], bm.id);
     if (job) return { saved: { status: 'downloading' } };
     if ((item.saved?.tries || 0) >= 3) return { saved: { status: 'failed' } };
@@ -559,7 +560,11 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
       throw new AppError(ERR.PROVIDER_CONFIG, `开工前检查没通过：${detail}`);
     }
     if (req.body?.brief !== undefined) S.applyBrief(p.id, String(req.body.brief), { clearMissing: true });
-    if (videoType !== undefined) S.patchSettings(p.id, { videoType });
+    // D100：用户点过就以用户为准；没点就用系统识别的（确认页已经显示成选中了）；都没有就留空，看原视频时补认
+    const auto = j(db.get('SELECT item FROM benchmarks WHERE id=?', p.selected_benchmark_id)?.item, {})?.videoTypeAuto?.key || '';
+    if (videoType) S.patchSettings(p.id, { videoType, videoTypeBy: p.settings?.videoTypeBy === 'user' || videoType !== auto ? 'user' : 'auto' });
+    else if (!p.settings?.videoType && auto) S.patchSettings(p.id, { videoType: auto, videoTypeBy: 'auto' });
+    else if (videoType === '') S.patchSettings(p.id, { videoType: '', videoTypeBy: null });
     if (cfg.lookbook?.enabled && S.flow.active(p.id, 'lookbook')) throw bad('形象预览还在出，好了就能开始');
     // D-a：开工前先查「看原视频」这笔（不够就 402，不改状态、不排任务）
     billing.beforeSpend(p.account_id, 0.3, '看原视频', { projectId: p.id });
@@ -572,7 +577,7 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   app.put('/api/projects/:id/video-type', async (req) => {
     const p = own(req);
     const videoType = normalizeVideoType(req.body?.videoType);
-    S.patchSettings(p.id, { videoType });
+    S.patchSettings(p.id, { videoType, videoTypeBy: videoType ? 'user' : null });
     return { ok: true, videoType };
   });
   app.post('/api/projects/:id/pause', async (req) => { const p = own(req); assertNotFinalizing(p); S.flow.pause(p.id); return { project: await projectView(S, p.id) }; });
