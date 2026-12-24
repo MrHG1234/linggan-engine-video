@@ -30,7 +30,7 @@ export function collectTexts(shots) {
       const start = measured ? measured[0] : Math.min(...used.map((f) => span[f][0]));
       const end = measured ? measured[1] : Math.max(...used.map((f) => span[f][1]));
       const box = t.box && [t.box.x, t.box.y, t.box.w, t.box.h].every((v) => Number.isFinite(Number(v))) ? { x: clamp(t.box.x), y: clamp(t.box.y), w: clamp(t.box.w), h: clamp(t.box.h) } : { x: 0.1, y: 0.06, w: 0.8, h: 0.06 };
-      out.push({ id: `t${sh.index}_${k}`, shotIndex: sh.index, text: String(t.text).slice(0, 60), box, style: t.style || '其他', start: r2(start), end: r2(Math.max(end, start + 0.6)) });
+      out.push({ id: `t${sh.index}_${k}`, shotIndex: sh.index, text: String(t.text).slice(0, 60), box, style: t.style || '其他', start: r2(start), end: r2(Math.max(end, start + 0.6)), ...(t.boxUnsure ? { boxUnsure: true } : {}) });
     }
   }
   return out;
@@ -56,6 +56,73 @@ export function textsToMeasure(shots, { minSec = 2.5 } = {}) {
     const refT = pts[seen[0] || sh.vision?.framesSent?.[0] || 'first'];
     out.push({ id: t.id, text: t.text, shotIndex: sh.index, k, box: t.box, shotStart: sh.start, shotEnd: sh.end, refT, start: t.start, end: t.end });
   }
+  return out;
+}
+
+const plainText = (s) => String(s || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+/**
+ * 用专用 OCR 的字行校准一处文字的框（2026-12-23）：通用视觉模型给的框会偏（线上 prj_098ac9bd 偏高 15% 画面，去字涂在了脸上、标题反而没擦）。
+ * lines：parseOcr 的结果 [{ text, box:[x0,y0,x1,y1] }]。返回合并后的 { x, y, w, h }；对不上返回 null。
+ */
+export function matchTextBox(text, lines = [], pad = 0.006) {
+  const want = plainText(text);
+  if (!want) return null;
+  const hit = (lines || []).filter((l) => {
+    const s = [...plainText(l.text)];
+    if (!s.length || (s.length < 2 && [...want].length > 1)) return false;
+    return s.filter((c) => want.includes(c)).length / s.length >= 0.7;
+  });
+  const got = new Set(hit.flatMap((l) => [...plainText(l.text)]));
+  const uniq = [...new Set(want)];
+  if (!hit.length || uniq.filter((c) => got.has(c)).length / uniq.length < 0.5) return null;
+  const x0 = clamp(Math.min(...hit.map((l) => l.box[0])) - pad), y0 = clamp(Math.min(...hit.map((l) => l.box[1])) - pad);
+  const x1 = clamp(Math.max(...hit.map((l) => l.box[2])) + pad), y1 = clamp(Math.max(...hit.map((l) => l.box[3])) + pad);
+  return { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) };
+}
+
+/**
+ * 每处文字的准确框和出现时间。readAt(秒) → OCR 字行 | null（没读成）；mapN(列表, fn) 限并发执行。
+ * 从认出文字那一帧往两边找：连续 2 次读不到才算没了，边界再对半细找 3 次。
+ */
+export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise.all(items.map(fn)), { minStep = 0.5, maxProbes = 12 } = {}) {
+  const out = {};
+  const refs = [...new Set(list.map((t) => t.refT))];
+  await mapN(refs, (t) => readAt(t));
+  const todo = [];
+  for (const t of list) {
+    const lines = await readAt(t.refT);
+    if (lines === null) continue;
+    const box = matchTextBox(t.text, lines);
+    out[t.id] = box ? { box } : null;
+    if (box && t.shotEnd - t.shotStart > 1) todo.push(t);
+  }
+  const gridOf = (t) => {
+    const len = t.shotEnd - t.shotStart; const n = Math.max(2, Math.min(maxProbes * 2, Math.floor(len / minStep)));
+    const a = t.shotStart + 0.05, b = t.shotEnd - 0.1;
+    return Array.from({ length: n }, (_, i) => r2(a + ((b - a) * i) / (n - 1)));
+  };
+  await mapN([...new Set(todo.flatMap(gridOf))], (t) => readAt(t));
+  await mapN(todo, async (t) => {
+    const boxes = [out[t.id].box];
+    const seen = async (at) => { const l = await readAt(at); if (l === null) return null; const b = matchTextBox(t.text, l); if (b) boxes.push(b); return !!b; };
+    const grid = gridOf(t);
+    const walk = async (pts, edge) => {
+      let hit = t.refT; let miss = null; let n = 0;
+      for (const at of pts) {
+        const ok = await seen(at);
+        if (ok === null) continue;
+        if (ok) { hit = at; miss = null; n = 0; } else { if (miss === null) miss = at; if (++n >= 2) break; }
+      }
+      if (miss === null) return edge;
+      for (let k = 0; k < 3; k++) { const m = r2((hit + miss) / 2); const ok = await seen(m); if (ok === null) break; if (ok) hit = m; else miss = m; }
+      return miss;
+    };
+    const end = await walk(grid.filter((x) => x > t.refT), t.shotEnd);
+    const start = await walk(grid.filter((x) => x < t.refT).reverse(), t.shotStart);
+    const x0 = Math.min(...boxes.map((b) => b.x)), y0 = Math.min(...boxes.map((b) => b.y));
+    const x1 = Math.max(...boxes.map((b) => b.x + b.w)), y1 = Math.max(...boxes.map((b) => b.y + b.h));
+    out[t.id] = { box: { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) }, span: [r2(start), r2(end)] };
+  });
   return out;
 }
 
@@ -106,6 +173,14 @@ export function normalizeContract(texts, data, extraTaboo = []) {
     return { ...t, action, text: action === 'delete' ? '' : text, original: t.text };
   });
 }
+
+/**
+ * 卡点变装：原片的标题 / 花字只擦掉、不换成新的（2026-12-25 用户反馈「莫名其妙多了一个字幕」）。
+ * 用自己口播稿的作品不算，照口播的规则走。
+ */
+export const eraseOnlyTexts = (p) => !p?.storyboard?.timeline?.custom && !!(p?.storyboard?.outfitWhole || p?.settings?.videoType === 'outfit');
+/** 每处文字都记成「删除」：去字照旧按原片的框擦，合成时不再加字 */
+export const eraseAllContract = (texts) => normalizeContract(texts, { items: (texts || []).map((t) => ({ id: t.id, action: 'delete' })) });
 
 /** 文字检查（不对客户展示）：违禁词、残留原文、出画 */
 export function checkContract(items) {

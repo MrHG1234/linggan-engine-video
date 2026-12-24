@@ -458,6 +458,10 @@ try {
       if (want.length === 1 && String(req.draftPrompt || '').includes(want[0] === '黑色吊带裙' ? '和田玉手镯' : '黑色吊带裙')) throw new Error(`第 ${s.index + 1} 段混进了另一套的产品`);
     }
     if (!(await proj(vid)).looks.locked) throw new Error('开始做视频后对位应锁住');
+    // 2026-12-25：卡点变装只擦掉原片的字，不自动写新的加上去
+    const vtc = JSON.parse(db.get('SELECT settings FROM projects WHERE id=?', vid).settings).textContract || [];
+    if (!vtc.length || vtc.some((t) => t.action !== 'delete')) throw new Error(`变装不该自动加字：${JSON.stringify(vtc).slice(0, 300)}`);
+    if (!(await proj(vid)).textsErased) throw new Error('变装：成片页应写明「原片上的字去掉了，没有加新的」');
     log(`变装：选好两件 → ${v.segments.length} 段各按自己那套换（${v.segments.map((s) => s.looks.map((x) => x.name).join('→')).join(' / ')}）✓；开始做后对位锁住 ✓`);
   }
 
@@ -567,8 +571,10 @@ try {
   log('服务端重启后：两条作品状态完整恢复，分段接着做完 ✓');
 
   // ⑧ 积分：每笔 = 成本×100（1 元 = 100 积分）×2 向上取整，整数；客户能看到的数据里没有实现细节
-  const rows = db.all('SELECT cost_yuan, credits FROM cost_ledger WHERE project_id=?', p.id);
-  for (const x of rows) if (x.credits !== (x.cost_yuan > 0 ? Math.ceil(x.cost_yuan * perYuan * 2 - 1e-9) : 0)) throw new Error(`单笔扣费不对：成本 ${x.cost_yuan} 扣了 ${x.credits}`);
+  const rows = db.all('SELECT cost_yuan, credits, note FROM cost_ledger WHERE project_id=?', p.id);
+  // 识别视频类型由平台承担（D100）：成本照记、不扣积分
+  const platformPaid = (x) => /识别视频类型/.test(x.note || '');
+  for (const x of rows) if (platformPaid(x) ? x.credits !== 0 : x.credits !== (x.cost_yuan > 0 ? Math.ceil(x.cost_yuan * perYuan * 2 - 1e-9) : 0)) throw new Error(`单笔扣费不对：成本 ${x.cost_yuan} 扣了 ${x.credits}`);
   const cr = await api('/api/me/credits');
   if (cr.ledger.some((l) => !Number.isInteger(l.delta) || !Number.isInteger(l.balance))) throw new Error('出现小数积分');
   log(`积分：每笔 = 成本×${perYuan}×2 向上取整、全是整数 ✓`);

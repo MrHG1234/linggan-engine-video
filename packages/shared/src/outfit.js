@@ -101,7 +101,7 @@ const KINDS = ['卡点变装', '前后对比', '多款展示'];
  * @param {{ minConfidence?: number, total?: number }} opts
  * @returns {{ detected: boolean, reason?: string, kind?: string, confidence?: number, items?: object[], changes?: object[], runs?: object[] }}
  */
-export function normalizeLooks(data, shots = [], frames = [], { minConfidence = 0.6, total } = {}) {
+export function normalizeLooks(data, shots = [], frames = [], { minConfidence = 0.6, total, trusted = false } = {}) {
   const no = (reason, extra = {}) => ({ detected: false, reason, ...extra });
   if (!data || typeof data !== 'object') return no('没有结果');
   const conf = Number.isFinite(Number(data.confidence)) ? Math.max(0, Math.min(1, Number(data.confidence))) : 0;
@@ -169,8 +169,10 @@ export function normalizeLooks(data, shots = [], frames = [], { minConfidence = 
       approx: rs.some((r) => r.approx),
     };
   });
-  // 除第一套外每套都不到 1 秒：多半是误判（一闪而过的镜头），按不是变装处理
-  if (items.slice(1).every((x) => x.seconds < 1)) return no('其它几套都一闪而过', { confidence: conf });
+  // 只多出一套、又不到 1 秒：多半是误判（一闪而过的镜头），按不是变装处理。
+  // 2026-12-23 线上 prj_098ac9bd：卡点变装 13 套、每套 0.5 秒，被这条规则否掉 → 整条只换了一套。
+  // 认出 3 套以上、或类型已定为卡点变装（trusted）时，每套短正是卡点的特征，不再否掉
+  if (!trusted && items.length < 3 && items.slice(1).every((x) => x.seconds < 1)) return no('其它几套都一闪而过', { confidence: conf });
   const changes = runs.slice(1).map((r, i) => ({ at: r.start, from: runs[i].look, to: r.look, approx: r.approx }));
   return { detected: true, kind: KINDS.includes(data.kind) ? data.kind : '卡点变装', confidence: conf, items, changes, runs };
 }

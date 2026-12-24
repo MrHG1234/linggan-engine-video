@@ -12,9 +12,10 @@ const terminal = (st) => ['succeeded', 'failed', 'cancelled'].includes(st);
  * 每段都好了之后要不要自动合成成片（P0-3）：
  * - 默认自动合成（与手动「合成成片」一致：置 finalizing + 排 finalize 任务）；
  * - 背景音乐要客户选（musicPlan.kind === 'ask'，见 compose.musicPlan / pickBgm）→ 不自动合成，留给页面提示选音乐后再点按钮；
+ * - 有一段自动检查判为严重问题（脸被挡、产品不对、严重畸形）→ 不自动合成，等客户看过再决定重做还是照样合成（2026-12-23）；
  * - 已有进行中的 finalize / compose → 不重复排；
  * - trustMode 仍兼容（旧后台开关）；S.cfg.autoFinalize === false 仅供端到端测试关掉自动合成。
- * @returns {{ run: boolean, reason: 'not-ready'|'active'|'state'|'music-ask'|'disabled'|'trust'|'ready' }}
+ * @returns {{ run: boolean, reason: 'not-ready'|'active'|'state'|'music-ask'|'qc-fail'|'disabled'|'trust'|'ready' }}
  */
 export function shouldAutoFinalize(S, p, { segments = [], activeFinalize = false } = {}) {
   const segs = Array.isArray(segments) ? segments : [];
@@ -23,6 +24,7 @@ export function shouldAutoFinalize(S, p, { segments = [], activeFinalize = false
   if (activeFinalize) return { run: false, reason: 'active' };
   if (p?.state && !['making', 'finalizing'].includes(p.state)) return { run: false, reason: 'state' };
   if (musicPlan(p)?.kind === 'ask') return { run: false, reason: 'music-ask' };
+  if (segs.some((x) => x?.hardFail)) return { run: false, reason: 'qc-fail' };
   const trust = !!(S?.cfg?.trustMode || p?.settings?.trustMode);
   if (!trust && S?.cfg?.autoFinalize === false) return { run: false, reason: 'disabled' };
   return { run: true, reason: trust ? 'trust' : 'ready' };
@@ -118,7 +120,7 @@ export function makeHandler(S) {
       // 例外：背景音乐要客户选（musicPlan.kind === 'ask'）时留给页面提示选音乐后再点「合成成片」；
       // 已有进行中的 finalize / compose 不重复排；trustMode 兼容。
       const cur = S.project(pid);
-      const segs = S.db.all('SELECT status FROM segments WHERE project_id=?', pid);
+      const segs = S.db.all("SELECT s.status, s.idx, COALESCE(json_extract(c.qc,'$.hardFail'),0) hardFail FROM segments s LEFT JOIN candidates c ON c.id=s.chosen_candidate_id WHERE s.project_id=? ORDER BY s.idx", pid);
       const activeFin = !!(S.flow.active(pid, 'finalize') || S.flow.active(pid, 'compose'));
       const auto = shouldAutoFinalize(S, cur, { segments: segs, activeFinalize: activeFin });
       if (auto.run) {
@@ -135,6 +137,11 @@ export function makeHandler(S) {
         }
       } else if (auto.reason === 'music-ask') {
         ctx.progress(1, '每段都好了，等你选一下音乐再合成');
+      } else if (auto.reason === 'qc-fail') {
+        const bad = segs.filter((x) => x.hardFail).map((x) => x.idx + 1).join('、');
+        ctx.warn(`第 ${bad} 段自动检查有严重问题，没有自动合成`);
+        ctx.progress(1, `第 ${bad} 段可能有明显问题，等你看过再合成`);
+        S.notify(cur.account_id, { projectId: pid, kind: 'action', title: `第 ${bad} 段可能有明显问题，先看一下`, body: '不满意可以重做这一段；觉得没问题就点「合成成片」。' });
       } else {
         ctx.progress(1, '每段都好了');
       }

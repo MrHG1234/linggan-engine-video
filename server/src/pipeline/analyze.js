@@ -5,8 +5,8 @@ import { id as newId, now, j } from '../db/index.js';
 import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks } from '@lj/shared';
 import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
 import { NonRetryableError, CancelledError } from '../queue/index.js';
-import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround } from './texts.js';
-import { recordOverlays } from './text-plan.js';
+import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround, calibrateTexts } from './texts.js';
+import { recordOverlays, parseOcr } from './text-plan.js';
 import { patchBenchmarkItem, stripAgentItem, ownKey } from './fetch-source.js';
 import { analysisTimeline, talkingHead } from './timeline.js';
 import { isBeatOutfit } from './outfit-whole.js';
@@ -200,7 +200,8 @@ export async function detectLooks(S, ctx, { item, manifestItem, shots, industry,
   }
   const pre = vt === 'outfit' ? { run: true, reason: '用户选的是卡点变装' } : outfitPrefilter({ item: fullItem, shots, industry });
   if (!pre.run) return { detected: false, reason: pre.reason, skipped: 'rule' };
-  const frames = pickLookFrames(shots, S.cfg.vision.looksMaxFrames, { sample: !!sourceKey });
+  // 已定为卡点变装：抽帧加密（每套常常只有 0.5 秒，0.5 秒一张会漏）
+  const frames = pickLookFrames(shots, S.cfg.vision.looksMaxFrames, { sample: !!sourceKey, ...(vt === 'outfit' ? { minStep: 0.3 } : {}) });
   if (frames.length < 2) return { detected: false, reason: '能看的画面不够' };
   const dir = S.tmpDir('looks');
   try {
@@ -224,7 +225,7 @@ export async function detectLooks(S, ctx, { item, manifestItem, shots, industry,
     const data = await S.llm(ctx, 'looks', { title: fullItem.title || fullItem.desc || '', music: fullItem.music?.title || '', durationSec: duration, shotCount: shots.length,
       outfits: shots.map((x) => ({ index: x.index, start: x.start, end: x.end, outfit: x.vision?.outfit || '' })), labels: frames.map((f) => f.label) },
     { vision: true, images, label: '看原视频', meta: { title: fullItem.title || '', frames } });
-    const out = normalizeLooks(data, shots, frames, { minConfidence: S.cfg.vision.looksMinConfidence, total: duration });
+    const out = normalizeLooks(data, shots, frames, { minConfidence: S.cfg.vision.looksMinConfidence, total: duration, trusted: vt === 'outfit' });
     // 抽出来的帧没有现成的图：把每套的第一帧存下来当缩略图（制作页上要给客户看）
     for (const x of out.items || []) {
       if (x.thumbKey) continue;
@@ -704,14 +705,27 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 2026-12-22：文字出现时间（本地 ffmpeg 量，不花钱）也只依赖看过的镜头，原来在风格锚 / 穿搭之前串行等完，
       //            现在三步一起发出去，省掉一整段等待。
       ctx.progress(0.86, '正在看原视频');
-      const spansP = ctx.step('textTiming', async () => measureTextSpans(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate }));
+      // 2026-12-23：先用专用 OCR 把标题 / 花字的框校准，再量出现时间；去字、加新标题都用这个框
+      const boxesP = ctx.step('textBoxes', async () => (S.project(p.id).settings?.textMode === 'plan' ? {} : calibrateTextBoxes(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate }))).then((bx) => {
+        for (const [id, b] of Object.entries(bx || {})) {
+          const [si, k] = id.slice(1).split('_').map(Number);
+          const vt = shots.find((x) => x.index === si)?.vision?.texts?.[k];
+          if (!vt) continue;
+          if (!b) { vt.boxUnsure = true; continue; }
+          vt.box = b.box;
+          if (b.span) { vt.span = b.span; vt.spanByOcr = true; }
+        }
+      });
+      boxesP.catch(() => {}); // 错误在下面 await 时抛
+      const spansP = ctx.step('textTiming', async () => boxesP.then(async () => measureTextSpans(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate })));
       // 2026-12-22 审查修正：style 的提示词要用「量出来的文字出现时间」，所以先等 span 写回 shots 再让 style 取 collectTexts；
       // 用 spansApplied 当闸门，style 的图片下载仍与 textTiming / looks 并行，只是 LLM 调用前等一下。
-      const spansApplied = spansP.then((sp) => {
+      const spansApplied = spansP.then(async (sp) => {
+        await boxesP; // 重试时 textTiming 命中缓存，也要等校准的框写回
         for (const [id, sp1] of Object.entries(sp || {})) {
           const [si, k] = id.slice(1).split('_').map(Number);
           const vt = shots.find((x) => x.index === si)?.vision?.texts?.[k];
-          if (vt) vt.span = sp1;
+          if (vt && !vt.spanByOcr) vt.span = sp1;
         }
         return sp;
       });
@@ -754,6 +768,11 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 视频类型（D100）在看穿搭之前收：用户没选的用系统识别的（变装以外的类型跳过看穿搭）
       const looks0 = ctx.step('looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: (await vtypeJob)?.key || '' }));
       const [spans, styleRes, looksRes] = await Promise.all([spansApplied, styleData, looks0]);
+      // 2026-12-23：定了卡点变装却没认出换装 → 停下来说清楚，不悄悄按一套衣服做完再扣做视频的钱
+      if (S.cfg.vision.looks && !looksRes?.detected && !timeline0(S, p) && (await vtypeJob)?.key === 'outfit') {
+        ctx.warn(`选的是卡点变装，但没认出换装：${looksRes?.reason || ''}`);
+        throw new NonRetryableError(ERR.BAD_INPUT, '这条选的是卡点变装，但没认出原视频换了几套衣服，先停在这里，还没开始做视频。可以换一条原视频，或者新建作品时把类型改成「商品换物」');
+      }
       // 换装点对齐到原片真实的转场帧（不花钱，ffmpeg 量帧差）：整条生成时模型照提示词里的时间换装，时间要准到帧
       let looks = await ctx.step('looks_snap', async () => snapLooks(S, ctx, looksRes, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
       // 卡点变装（换得多、每套很短）：整条一次交给视频模型生成，不切段（2026-12-18 D94）
@@ -928,6 +947,43 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       return { shots: shots.length, segments: segments.length };
 }
 
+
+/**
+ * 标题 / 花字的位置和出现时间用专用 OCR 校准（2026-12-23）：{ 文字 id: { box, span? } | null }。
+ * null = 那一帧里读不到这句字（框不可信，不拿它去字）；OCR 没读成的不返回，照旧用原来的框。
+ * 镜头里再隔一段读一次：标题会放大 / 移动，框取并集；出现到哪一秒也按读到的算（人在字后面动，比像素量不准）。
+ */
+export async function calibrateTextBoxes(S, ctx, { sourceKey, shots, srcFile = null, gate = null }) {
+  const list = textsToMeasure(shots, { minSec: 0 });
+  if (!list.length || !(sourceKey || srcFile) || S.cfg.providerMode === 'mock') return {};
+  const dir = S.tmpDir('txtbox');
+  try {
+    const src = srcFile || await S.localCopy(sourceKey, dir);
+    const cache = new Map(); let left = 72; // 每次一张图；上限防止镜头很多的长片一直读
+    const readAt = (t) => {
+      const key = t.toFixed(2);
+      if (!cache.has(key)) {
+        if (left-- <= 0) return Promise.resolve(null);
+        cache.set(key, (async () => {
+          for (let k = 0; k < 3; k++) {
+            gate?.check?.();
+            try {
+              const f = await extractFrame(src, t, join(dir, `t${key}.jpg`), { width: 720 });
+              const lines = parseOcr(await S.llm(ctx, 'overlayOcr', {}, { vision: true, json: false, model: S.cfg.vision?.ocrModel, images: [{ url: await toDataUrl(f, { maxEdge: 1280 }) }], label: '看原视频' }));
+              if (lines) return lines;
+            } catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; }
+          }
+          return null;
+        })());
+      }
+      return cache.get(key);
+    };
+    const out = await calibrateTexts(list, readAt, (items, fn) => mapLimit(items, 4, fn));
+    const n = Object.values(out).filter(Boolean).length;
+    ctx.log(`标题 / 花字的位置校准了 ${n} 处${Object.keys(out).length > n ? `，${Object.keys(out).length - n} 处没读到（不拿它去字）` : ''}`);
+    return out;
+  } finally { S.rmTmp(dir); }
+}
 
 /** 量标题/花字的实际出现时间：返回 { 文字id: [开始秒, 结束秒] }；量不了的不返回（退回三帧推算） */
 async function measureTextSpans(S, ctx, { sourceKey, shots, srcFile = null, gate = null }) {

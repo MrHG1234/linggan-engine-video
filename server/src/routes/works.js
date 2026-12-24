@@ -8,6 +8,7 @@ import { customerJob, validVoiceId } from '../services.js';
 import { customerError } from '../customer-text.js';
 import { patchBenchmarkItem } from '../pipeline/fetch-source.js';
 import { parseDouyinLink } from '../pipeline/benchmark-link.js';
+import { lookImagePlan, MAX_LOOK_IMAGES } from '../pipeline/outfit-whole.js';
 
 const bad = (msg) => new AppError(ERR.BAD_INPUT, msg);
 /** 视频类型（P1-6）：'' = 不指定（系统自己判断）；outfit = 卡点变装 / talk = 出镜口播 / product = 商品换物 */
@@ -782,6 +783,10 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     const missing = looks.items.filter((x) => !items[String(x.id)]);
     if (missing.length) throw bad(`第 ${missing.map((x) => x.id).join('、')} 套还没选`);
     if (!Object.values(items).some((x) => x.kind === 'product')) throw bad('至少要有一套穿你的产品');
+    if (p.storyboard?.outfitWhole) {
+      const n = lookImagePlan(looks.items.map((x) => ({ lookId: x.id, ...items[String(x.id)] }))).used.length;
+      if (n > MAX_LOOK_IMAGES) throw bad(`一条视频最多换 ${MAX_LOOK_IMAGES} 套不同的衣服，现在是 ${n} 套，请让几套穿同一件`);
+    }
     const locked = !!p.look_map?.lockedAt;
     const changed = ids.filter((k) => JSON.stringify(prev[k] || null) !== JSON.stringify(items[k]));
     if (locked && changed.length && !body.redo) throw Object.assign(bad('已经开始做了，换这一套要重做穿它的那几段'), { statusCode: 409 });

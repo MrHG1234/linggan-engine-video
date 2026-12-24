@@ -25,6 +25,9 @@ export function appearances(looks) {
   return out.sort((p, q) => p.start - q.start);
 }
 
+/** 去掉「（与第二张图人物大小一致）」这类指代附图的话：视频模型那边的图片编号是另一套，会看错 */
+export const dropImageRefs = (s) => String(s || '').replace(/[（(][^（()）]*(?:第[一二两三1-3]张图|(?:原视频)?图\s*[一二12])[^（()）]*[)）]/g, '').trim();
+
 /** 每套的造型文字（客户能改）：发型 / 妆容 / 发饰首饰 / 鞋子 */
 export const styleTextOf = (x) => [`发型：${x.hair || ''}`, `妆容：${x.makeup || ''}`, `发饰和首饰：${x.accessories || ''}`, `鞋子：${x.shoes || ''}`].join('\n');
 
@@ -57,7 +60,7 @@ export function wholeOutfitPrompt({ scene, opening, apps, names, total }) {
     // 时间是原片真实的转场帧（snapLooksToCuts），和参考视频里的特效对得上——12-18 线上那条时间偏早 0.24 秒以上的 3 次全变成了硬切
     lines.push(`转场：@视频1里一共有 ${rest.length} 次转场，每一次的转场特效都照@视频1在同一时刻的那一次来做（特效的样子、方向、快慢、持续的帧数和残影的模糊程度都和@视频1一样）；${rest.length} 次一次都不能少，最后几次也和前面一样完整，不能变成直接硬切；转场时画面里不能出现两个清楚的人并排站着。`);
     lines.push(`${f2(first.end)}秒之后人物沿@视频1的走位路线一直往前走，每一时刻在画面中的位置、大小、和镜头的距离都和@视频1同一时刻一样（@视频1里人走近了多少，生成的就走近多少），不能原地踏步，到${f2(total)}秒时和@视频1最后一帧一样。`);
-    lines.push(`${f2(first.end)}秒之后完全照@视频1：人物的走位路线、步伐、姿态、停顿、在画面中的位置和大小与@视频1逐帧一致；@视频1每转场一次就换成下一套，按顺序、不重复、不跳过：` + rest.map((a, i) => `第${i + 1}次转场（@视频1第${f2(a.start)}秒那一次）→ ${f2(a.start)}~${f2(Math.min(a.end, total))}秒变成@图片${a.idx + 1}的样子（${names[a.idx]}）`).join('；') + '。');
+    lines.push(`${f2(first.end)}秒之后完全照@视频1：人物的走位路线、步伐、姿态、停顿、在画面中的位置和大小与@视频1逐帧一致；@视频1每转场一次就换成下一套，按顺序、${new Set(apps.map((a) => a.idx)).size < apps.length ? '' : '不重复、'}不跳过：` + rest.map((a, i) => `第${i + 1}次转场（@视频1第${f2(a.start)}秒那一次）→ ${f2(a.start)}~${f2(Math.min(a.end, total))}秒变成@图片${a.idx + 1}的样子（${names[a.idx]}）`).join('；') + '。');
   }
   lines.push('每一次换装都发生在这次转场特效最强的那一刻，时间和@视频1的转场对齐到帧。画面清晰稳定，人物动作流畅连贯。');
   return lines.join('\n');
@@ -128,9 +131,9 @@ export function stylingHandler(S) {
             const li = looksIn.find((y) => y.lookId === x.id);
             const s = (plan?.looks || []).find((y) => Number(y.lookId ?? y.slot) === Number(x.id)) || {};
             const b = map[x.id];
-            return { lookId: x.id, role: x.role, kind: b?.kind === 'product' ? 'product' : 'plain', productId: b?.kind === 'product' ? b.productId : null, outfit: li.outfit.split('：')[0], styleText: styleTextOf(s), imageKey: null, imageStatus: 'pending', version: 0 };
+            return { lookId: x.id, role: x.role, kind: b?.kind === 'product' ? 'product' : 'plain', productId: b?.kind === 'product' ? b.productId : null, outfit: li.outfit.split('：')[0], styleText: dropImageRefs(styleTextOf(s)), imageKey: null, imageStatus: 'pending', version: 0 };
           });
-          st = save({ status: 'images', scene: String(plan?.scene || '').trim(), opening: String(plan?.opening || '').trim(), looks, plannedAt: now(), confirmedAt: null });
+          st = save({ status: 'images', scene: dropImageRefs(plan?.scene), opening: dropImageRefs(plan?.opening), looks, plannedAt: now(), confirmedAt: null });
           ctx.log(`造型方案好了：开头动作「${st.opening.slice(0, 40)}…」，背景「${st.scene.slice(0, 40)}…」`);
         }
         // 2. 定妆照参考：人物两张头肩照（指定了人物用他的照片，没指定用原片里的人）
@@ -192,16 +195,36 @@ export function stylingHandler(S) {
   };
 }
 
+/** 万相一次最多收 10 张参考图 */
+export const MAX_LOOK_IMAGES = 10;
+/**
+ * 每套用第几张定妆照：10 套以内每套一张（12-19 验收的写法不变）；超过 10 套时，后面穿同一件产品的共用前面那张，并到 10 张为止。
+ * 返回 { used: 要发出去的 looks, idxOf: lookId → 第几张 }
+ */
+export function lookImagePlan(looks, max = MAX_LOOK_IMAGES) {
+  // 从最后往前并，并到放得下为止（尽量多留几套不同的发型妆容）；和前面某一套穿同一件的才能并
+  const used = [...looks]; const sameAs = new Map();
+  for (let i = used.length - 1; i > 0 && used.length > max; i--) {
+    const x = used[i];
+    const first = x.kind === 'product' ? used.slice(0, i).find((y) => y.kind === 'product' && y.productId === x.productId) : null;
+    if (first) { sameAs.set(Number(x.lookId), Number(first.lookId)); used.splice(i, 1); }
+  }
+  const at = (id) => used.findIndex((y) => Number(y.lookId) === id);
+  return { used, idxOf: new Map(looks.map((x) => [Number(x.lookId), at(sameAs.get(Number(x.lookId)) ?? Number(x.lookId))])) };
+}
+
 /** 视频生成（整条一次）：返回候选需要的 { prompt, images }；定妆照按出场顺序 @图片1 起 */
 export async function wholeOutfitRequest(S, p, seg) {
   const sb = p.storyboard; const st = p.styling;
   if (!st?.looks?.length) throw new NonRetryableError(ERR.BAD_INPUT, '造型方案还没好');
   const order = st.looks.filter((x) => x.imageKey);
   if (order.length !== st.looks.length) throw new NonRetryableError(ERR.BAD_INPUT, '还有定妆照没出来');
-  const apps = appearances(sb.looks).map((a) => ({ ...a, idx: order.findIndex((x) => Number(x.lookId) === Number(a.lookId)) }));
-  const names = order.map((x) => x.outfit);
+  const { used, idxOf } = lookImagePlan(order);
+  if (used.length > MAX_LOOK_IMAGES) throw new NonRetryableError(ERR.BAD_INPUT, `一条视频最多换 ${MAX_LOOK_IMAGES} 套不同的衣服，现在是 ${used.length} 套，请让几套穿同一件`);
+  const apps = appearances(sb.looks).map((a) => ({ ...a, idx: idxOf.get(Number(a.lookId)) }));
+  const names = used.map((x) => x.outfit);
   const prompt = wholeOutfitPrompt({ scene: st.scene, opening: st.opening, apps, names, total: seg.duration });
-  const images = []; for (const x of order) images.push({ url: await S.modelUrl(x.imageKey) });
+  const images = []; for (const x of used) images.push({ url: await S.modelUrl(x.imageKey) });
   return { prompt, images };
 }
 

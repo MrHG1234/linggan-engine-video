@@ -139,7 +139,7 @@ export default function Done({ p, reload }) {
     ['人物', p.person?.name ? `换成「${p.person.name}」` : '用原视频里的人'],
     looked.length ? ['衣服', looked.join('；')] : p.product?.productId ? ['产品', p.product.name || '你 @ 的产品'] : null,
     ['文案', spoken ? `${spoken} 句，全部换成新说法` : '原片没有人说话，不用文案'],
-    ['字幕花字', p.settings?.subtitles === false ? '花字换成新文案，这一版不加字幕' : '位置不变，文字是新文案'],
+    ['字幕花字', p.textsErased && !spoken ? '原片上的字去掉了，没有加新的' : p.settings?.subtitles === false ? '花字换成新文案，这一版不加字幕' : '位置不变，文字是新文案'],
     ['音乐', bgmUsedLabel(r.bgmUsed)], // M10：按这一版实际用的音乐说
   ].filter(Boolean);
 

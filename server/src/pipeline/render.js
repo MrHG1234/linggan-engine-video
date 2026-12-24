@@ -15,7 +15,7 @@ import { productRefs, personRefs, sceneRef, sceneAsset, lookPlanOf, segmentProdu
 import { maskVideo, lastFrame, extractFrame, probe, toDataUrl, buildAudioTrack, sliceAudio, muxPreview, limitFps, cutSegment } from '@lj/media';
 import { fetchBuffer } from '../providers/http.js';
 import { latestScript } from './script.js';
-import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment } from './texts.js';
+import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment, eraseOnlyTexts, eraseAllContract } from './texts.js';
 import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash } from './timeline.js';
 import { wholeOutfitRequest } from './outfit-whole.js';
 import { productSlot, wholeProductPrompt } from './product-whole.js';
@@ -167,6 +167,13 @@ export function checkOptimizedPrompt(text, { videoLabel, imageLabels = [], maxLe
   return '';
 }
 
+/** 草稿写了「背景换成…」，优化结果里却没有「换」背景的意思：返回问题描述；没问题返回 '' */
+export function sceneChangeLost(draft, out) {
+  if (!/背景换成/.test(String(draft || ''))) return '';
+  const said = String(out || '').split(/[。；;\n]/).some((s) => /背景|场景/.test(s) && /换成|换为|替换|更换|改为|改成/.test(s) && !/(背景|场景)[^，,]{0,6}(维持|保持|不变|沿用)/.test(s));
+  return said ? '' : '优化结果把「换背景」改没了';
+}
+
 /**
  * 提交前必经的一步（D83）：草稿 + 引擎对应的 skill 全文 → LLM → 最终提示词。
  * - 同一份草稿在同一引擎上只优化一次（结果记在任务步骤状态里，让出 worker / 重试都不会重复调用）；
@@ -194,6 +201,8 @@ export async function optimizeVideoPrompt(S, ctx, { engine, draft, roles, segIdx
     problem = checkOptimizedPrompt(out, { videoLabel, imageLabels: roles.map((x) => x.label), maxLen });
     // 口播作品：口播稿原文和音色参考必须一字不差地留着，改了一个字人物就会说错话 → 退回草稿
     const lost = (mustKeep || []).filter((x) => x && !out.includes(x));
+    // 草稿要换背景，优化后写成了「维持背景」（2026-12-23 线上 prj_098ac9bd）→ 退回草稿
+    if (!problem) problem = sceneChangeLost(draft, out);
     if (!problem && lost.length) problem = `口播稿 / 音色参考被改动了（${lost.map((x) => `「${String(x).slice(0, 12)}…」`).join('、')}）`;
   } catch (e) {
     if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || isRetryable(e)) throw e;
@@ -215,7 +224,7 @@ async function ensureCleanClip(S, p, seg, dir) {
   // 无字版（D98）：用看原视频时 OCR 精确记下的框（字幕那条整段统一擦、产品标签连小图标一起擦）；没记下就退回大概的文字框
   const ov = textModeOf(S, p) === 'plan' ? p.storyboard?.overlays?.tracks : null;
   const from = seg.ref_start ?? seg.start, to = seg.ref_end ?? seg.end;
-  const boxes = ov ? eraseBoxesFor(ov, from, to) : textsInSegment(p.storyboard?.texts || [], seg).map((t) => ({ ...t.box, start: t.relStart, end: t.relEnd }));
+  const boxes = ov ? eraseBoxesFor(ov, from, to) : textsInSegment(p.storyboard?.texts || [], seg).filter((t) => !t.boxUnsure).map((t) => ({ ...t.box, start: t.relStart, end: t.relEnd }));
   if (!boxes.length) return seg.clip_key;
   const { eraseText } = await import('@lj/media');
   const src = await S.localCopy(seg.clip_key, dir);
@@ -769,7 +778,9 @@ function renderWholeOutfit(S, ctx, p, seg, dir, opts) {
     ...opts, label: '整条视频（卡点变装）', summary: '卡点变装整条一次生成（看整条效果，不满意点「重做这段」）',
     build: async () => {
       const req = await wholeOutfitRequest(S, p, seg);
-      return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照` };
+      // 参考视频先擦掉原片标题（合成时系统会加新标题，不擦就两行字叠在一起）
+      const videoKey = await ensureCleanClip(S, p, seg, dir);
+      return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照`, videoKey, record: { refKey: videoKey } };
     },
   });
 }
@@ -1327,6 +1338,14 @@ export function renderHandler(S) {
         if (p.storyboard?.timeline?.custom && !p.product?.name && !lookedProductNames(S, p).length) {
           const items = normalizeContract(texts, { items: texts.map((t) => ({ id: t.id, action: t.style === '字幕' ? 'delete' : 'keep', text: t.text })) });
           ctx.log(`只换口播稿：原片的 ${items.filter((x) => x.action === 'keep').length} 处标题/花字照抄原文`);
+          S.patchSettings(p.id, { textContract: items });
+          for (const s of all) setSeg(S, s.id, { text_contract: textsInSegment(items, s) });
+          return items.length;
+        }
+        // 2026-12-25：卡点变装只擦掉原片的标题 / 花字，不自动写新的加上去（客户没要求过，会觉得莫名其妙）
+        if (eraseOnlyTexts(p)) {
+          const items = eraseAllContract(texts);
+          ctx.log(`卡点变装：原片的 ${items.length} 处文字擦掉，不加新的`);
           S.patchSettings(p.id, { textContract: items });
           for (const s of all) setSeg(S, s.id, { text_contract: textsInSegment(items, s) });
           return items.length;
