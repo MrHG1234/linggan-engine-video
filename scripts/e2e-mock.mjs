@@ -484,6 +484,12 @@ try {
     await api(`/api/projects/${lp}/start`, { method: 'POST', body: { brief: `用这个 @[长口播稿](script:${longId})` } });
     x = await until('口播长：每段（含片尾续拍）做完', async () => { const y = await proj(lp); if (failed(y)) throw new Error(failed(y).error); return y.segments.length && y.readyCount === y.segments.length && y.segments.some((s) => s.kind === 'tail') && !y.jobs.some((j) => ['make', 'render'].includes(j.type) && ['queued', 'running', 'waiting'].includes(j.status)) && y; }, 400000);
     if (!x.script.lines.every((l) => l.custom)) throw new Error('客户的稿子应原样念');
+    // D103：再做一条直接用上一条看过的结果 —— 不重新认口播、不重新逐镜头看图，也不重复扣这两笔
+    const seen = db.all("SELECT kind, note FROM cost_ledger WHERE project_id=? AND (note='口播转写' OR note LIKE '视觉模型逐镜头标注%')", lp);
+    if (seen.length) throw new Error(`再做一条不该重新看原视频：${JSON.stringify(seen)}`);
+    if (!db.get("SELECT id FROM job_events WHERE project_id=? AND message LIKE '这条原片上次看过了%'", lp)) throw new Error('再做一条应直接用上次看过的结果');
+    if (JSON.stringify(JSON.parse(db.get('SELECT storyboard FROM projects WHERE id=?', lp).storyboard).shots).includes(p.id)) throw new Error('再做一条不该引用上一条作品的文件');
+    log('再做一条：原片和看过的结果直接复用，没有重新看、没有重复扣费 ✓');
     const sbL = db.get('SELECT storyboard FROM projects WHERE id=?', lp);
     const fin = JSON.parse(sbL.storyboard).timeline.final;
     const tails = x.segments.filter((s) => s.kind === 'tail');

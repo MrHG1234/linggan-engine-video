@@ -1,6 +1,6 @@
 // 看懂原视频：客户端下载 + ffmpeg 切镜头/抽帧/切段 + 上传 → 服务端 ASR（字级时间戳）→ 视觉逐镜头标注 → LLM 汇总 → 分镜 JSON。
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, copyFileSync } from 'node:fs';
 import { id as newId, now, j } from '../db/index.js';
 import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
 import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
@@ -12,29 +12,10 @@ import { analysisTimeline, talkingHead } from './timeline.js';
 import { isBeatOutfit, MAX_LOOK_IMAGES } from './outfit-whole.js';
 import { planProductChunks } from './product-whole.js';
 import { detectVideoTypeCore, saveVideoTypeAuto, VIDEO_TYPE_LABELS } from './video-type.js';
+import { mapLimit } from './parallel.js';
+import { seedFromPrevious, reuseSource, READ_VERSION } from './reuse.js';
 
 const FRAME_LABEL = { first: '首帧(first)', mid: '中间帧(mid)', last: '尾帧(last)' };
-
-/**
- * 限并发跑一批、按输入顺序返回（2026-12-21 提速）。
- * 逐镜头看图原来是 for + await 串行，镜头越多越慢；这里保持顺序不变，但同时在跑的镜头压到 limit 个。
- * 任一项抛错就把「还没开始的」全部停掉（fail-fast）：余额不足 / 超上限时不该再接着花后面几十个镜头的钱。
- * 已经在跑的那几个没法中途取消，但它们的错也会被收集，最后统一抛出第一个错（保持调用方看到的原因不变）。
- */
-async function mapLimit(list, limit, fn) {
-  const out = new Array(list.length);
-  let i = 0;
-  let err = null;
-  const worker = async () => {
-    while (i < list.length && !err) {
-      const k = i++;
-      try { out[k] = await fn(list[k], k); } catch (e) { if (!err) err = e; return; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, list.length)) }, worker));
-  if (err) throw err;
-  return out;
-}
 
 /**
  * 进程内「同一个任务的同一步只跑一次」（2026-12-21）。
@@ -223,15 +204,17 @@ export async function detectLooks(S, ctx, { item, manifestItem, shots, industry,
     const images = got.map((x) => x.image);
     ctx.checkCancel?.();
     const data = await S.llm(ctx, 'looks', { title: fullItem.title || fullItem.desc || '', music: fullItem.music?.title || '', durationSec: duration, shotCount: shots.length,
-      outfits: shots.map((x) => ({ index: x.index, start: x.start, end: x.end, outfit: x.vision?.outfit || '' })), labels: frames.map((f) => f.label) },
+      // 和逐镜头看图同时跑时还没有穿搭描述：整块不写，别写成「没看到人」误导它
+      outfits: shots.some((x) => x.vision) ? shots.map((x) => ({ index: x.index, start: x.start, end: x.end, outfit: x.vision?.outfit || '' })) : [], labels: frames.map((f) => f.label) },
     { vision: true, images, label: '看原视频', meta: { title: fullItem.title || '', frames } });
     const out = normalizeLooks(data, shots, frames, { minConfidence: S.cfg.vision.looksMinConfidence, total: duration, trusted: vt === 'outfit' });
     // 抽出来的帧没有现成的图：把每套的第一帧存下来当缩略图（制作页上要给客户看）
-    for (const x of out.items || []) {
-      if (x.thumbKey) continue;
+    // 2026-12-25（D103）：同时传（13 套一张一张传要十几秒，后面都在等）
+    await mapLimit(out.items || [], 6, async (x) => {
+      if (x.thumbKey) return;
       const f = frames.find((y) => y.label === x.thumbLabel && y.file);
       if (f && prefix) { x.thumbKey = `${prefix}/looks/look_${x.id}.jpg`; await S.putFile(x.thumbKey, f.file); }
-    }
+    });
     return { ...out, prefilter: pre.reason, framesSent: frames.length };
   } catch (e) {
     if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e;
@@ -239,6 +222,12 @@ export async function detectLooks(S, ctx, { item, manifestItem, shots, industry,
     return { detected: false, reason: '看穿搭出错', error: e.message };
   } finally { S.rmTmp(dir); }
 }
+
+/**
+ * 看穿搭能不能不等逐镜头看图就开始：送的帧放得下、不用靠「穿搭描述变了」来挑（见 pickLookFrames 的 must）。
+ * 超过 2 秒的镜头至少送 3 帧，其余每个镜头 1 帧。
+ */
+export const canLookEarly = (shots = [], max = 32) => shots.length > 0 && shots.reduce((n, s) => n + (s.end - s.start > 2 ? 3 : 1), 0) <= max;
 
 /** 换装点对齐原片转场帧：量帧差找转场（峰值那一帧），出错就用看图认出来的时间 */
 export async function snapLooks(S, ctx, looks, sourceKey, srcFile = null) {
@@ -462,6 +451,7 @@ export async function separateBgm(S, ctx, { manifest, meta, prefix, sentences, s
 export function makeSharedSource(S) {
   const dir = S.tmpDir('src');
   const memo = new Map();
+  const held = new Set();
   return {
     dir,
     get(key) {
@@ -475,6 +465,9 @@ export function makeSharedSource(S) {
       return p;
     },
     async getOrNull(key) { return key ? this.get(key) : null; },
+    /** 后台还在读这份副本的步骤：清掉之前等它们结束，不然读到一半文件没了，会把「没读到」当成结果记下来 */
+    hold(p) { held.add(p); p.then(() => held.delete(p), () => held.delete(p)); return p; },
+    async settle() { await Promise.allSettled([...held]); },
     cleanup() { try { S.rmTmp(dir); } catch (_) {} },
   };
 }
@@ -515,7 +508,7 @@ export function analyzeHandler(S) {
       catch (e) {
         if (isTerminalError(e)) gate.stop(e?.code || e?.message || '');
         throw e;
-      } finally { shared.cleanup(); }
+      } finally { await shared.settle(); shared.cleanup(); }
     },
   };
 }
@@ -530,6 +523,9 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       const prefix = `${S.keyPrefix(p.account_id, p.id)}/bm_${item.id}`;
       S.updateProject(p.id, { selected_benchmark_id: bm.id, stage: 'analysis' });
       S.db.run("UPDATE benchmarks SET status=CASE WHEN id=? THEN 'selected' ELSE 'candidate' END WHERE project_id=?", bm.id, p.id);
+
+      // 0. 「再做一条」：上一条看过的原片和结果直接拿来用（D103），后面命中检查点的步骤不再跑、不再扣费
+      await seedFromPrevious(S, ctx, p, bm, item, prefix);
 
       // 1. 下载 + 本地处理 + 上传（客户端；手动上传的文件在服务端处理）
       const manifest = await ctx.step('prep', async () => {
@@ -551,6 +547,11 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
             if (tooLong) ctx.warn(`原视频存得有点久，不再等了，这里自己下`);
           }
           Object.assign(item, latest);
+        }
+        // 「再做一条」但上次的结果用不上（规则变了 / 上次没看完）：原片还是上次那份，不用再下
+        if (!item.sourceKey && !item.saved?.key && item.reuse) {
+          const saved = await reuseSource(S, ctx, p, bm, item, prefix);
+          if (saved) Object.assign(item, { saved });
         }
         // 红狐主通道：还没存好原视频就先在服务端拿无水印原片转存，然后走下面的服务端处理（不用客户端下载）
         if (!item.sourceKey && !item.saved?.key && typeof S.useRedfox === 'function' && S.useRedfox(item.platform || 'douyin')) {
@@ -612,6 +613,22 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       const vtypeJob = onceStep(ctx, 'videoType', async () => resolveVideoType(S, ctx, { p, bm, sentences, meta, sourceKey: manifest.sourceKey, srcFile: await shared.getOrNull(manifest.sourceKey) }));
       vtypeJob.catch(() => {});
 
+      // 2.3 已经定为卡点变装的：看穿搭（整条里最慢的一次看图）只要原片画面，不用等逐镜头看图看完，现在就起头（2026-12-25，D103）。
+      //     镜头太多、要靠穿搭描述挑帧的不提前（canLookEarly）。用自己的一份原片副本：主链路中途出错会清掉共用的那份，
+      //     不能让它抽帧失败后把「没认出换装」记成结果。
+      const looksEarly = vtypeJob.then((v) => {
+        if (v?.key !== 'outfit' || !S.cfg.vision.looks || !canLookEarly(manifest.shots, S.cfg.vision.looksMaxFrames)) return undefined;
+        return onceStep(ctx, 'looks', async () => {
+          const dir = S.tmpDir('looksrc');
+          try {
+            const own = join(dir, 'source.mp4');
+            copyFileSync(await shared.get(manifest.sourceKey), own);
+            return await detectLooks(S, ctx, { item, manifestItem: manifest.item, shots: manifest.shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: own, videoType: 'outfit' });
+          } finally { S.rmTmp(dir); }
+        });
+      });
+      looksEarly.catch(() => {}); // 错误在下面收结果时抛
+
       // 4.4 口播长度适配（2026-12-17）：客户 @文案 了自己的口播稿 → 按 5 字/秒估多长；
       //     比原片短很多就按句截取原片前段，只分段、只生成这一段（截点之后不看、不切、不花钱）；
       //     比原片长就原片全长照做，多出来的等配音好了从最后一段尾帧续拍。
@@ -639,7 +656,10 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       let overlaysJob = null;
       if (timeline && S.cfg.video?.speechTextMode !== 'model') {
         S.patchSettings(p.id, { textMode: 'plan' });
+        // 上一条已经记过、用到的长度也一样 → 直接用（这一步要逐帧读字，最慢能到好几分钟）
+        const prevOv = ctx.getStep('overlays_prev');
         overlaysJob = onceStep(ctx, 'overlays', async () => {
+          if (prevOv?.data && Math.abs(prevOv.useLen - useLen) < 0.02) return prevOv.data;
           const dir = S.tmpDir('overlays');
           try {
             gate.check();
@@ -730,7 +750,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         }
         return sp;
       });
-      const styleData = ctx.step('style', async () => {
+      const styleData = onceStep(ctx, 'style', async () => {
         const allShots = manifest.shots || [];
         // 2026-12-22 提速（B2）：风格锚只要有图就行——优先选逐镜头看图时已经放进复用缓存的帧（省一次下载 / 缩放），
         // 缓存里没有（比如镜头步骤是上次断点直接返回的）再按原来的 mid → first 取。
@@ -767,8 +787,10 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         } finally { S.rmTmp(dir); }
       });
       // 视频类型（D100）在看穿搭之前收：用户没选的用系统识别的（变装以外的类型跳过看穿搭）
-      const looks0 = ctx.step('looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: (await vtypeJob)?.key || '' }));
-      const [spans, styleRes, looksRes] = await Promise.all([spansApplied, styleData, looks0]);
+      const looks0 = looksEarly.then((r) => r ?? onceStep(ctx, 'looks', async () => detectLooks(S, ctx, { item, manifestItem: manifest.item, shots, industry: p.industry, sourceKey: manifest.sourceKey, duration: meta.duration, prefix, srcFile: await shared.getOrNull(manifest.sourceKey), videoType: (await vtypeJob)?.key || '' })));
+      // 2026-12-25（D103）：后面的拆解、切段只等「换了几套」；文字时间和风格锚只有拼分镜才用得到，留在后台接着跑，拼之前再收
+      spansApplied.catch(() => {}); styleData.catch(() => {}); shared.hold(spansApplied);
+      const looksRes = await looks0;
       // 2026-12-23：定了卡点变装却没认出换装 → 停下来说清楚，不悄悄按一套衣服做完再扣做视频的钱
       if (S.cfg.vision.looks && !looksRes?.detected && !timeline0(S, p) && (await vtypeJob)?.key === 'outfit') {
         ctx.warn(`选的是卡点变装，但没认出换装：${looksRes?.reason || ''}`);
@@ -794,7 +816,10 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
 
       // 4. LLM 汇总（钩子、节奏、结构）
       ctx.progress(0.9, '正在整理原视频的钩子、节奏、结构');
-      const analysis = await ctx.step('analysis', () => S.llm(ctx, 'analysis', { goal: p.goal, item: { ...item, ...(manifest.item || {}) }, shots, transcript: sentences, durationSec: meta.duration, speechDet, looks: looks.detected ? looks : null }, { model: S.cfg.llm.models.analysis }));
+      // 整条一次生成的卡点变装不按内容分段：拆解和切片段同时做，拼分镜前再收（D103）
+      const analysisJob = onceStep(ctx, 'analysis', () => S.llm(ctx, 'analysis', { goal: p.goal, item: { ...item, ...(manifest.item || {}) }, shots, transcript: sentences, durationSec: meta.duration, speechDet, looks: looks.detected ? looks : null }, { model: S.cfg.llm.models.analysis }));
+      analysisJob.catch(() => {});
+      let analysis = outfitWhole ? null : await analysisJob;
 
       // 4.4.1 商品换物整条一次生成（D100）：选了 / 认成商品换物、原片没人对着镜头说话、也不是用自己的口播稿 → 不分段
       //       （有人对着镜头说话的照口播分段：一次生成超过 15~20 秒口播会乱）
@@ -923,11 +948,15 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 客户给了自己的口播稿：不管原片有没有人说话，都按「有口播」做（稿子要念出来）
       // 分轨（2.5 起的那笔）到这里才收：它只影响成片用哪段伴奏，前面所有看图 / 分段都不用等它。
       const bgmStep = await bgmJob;
+      if (outfitWhole) analysis = await analysisJob;
+      const [styleRes] = await Promise.all([styleData, spansApplied]);
       // 兼容旧版（这里以前存的是 key 字符串；排队中的老任务恢复时可能是字符串）
       const bgm = typeof bgmStep === 'string' ? { key: bgmStep } : (bgmStep || { key: null });
       const bgmKey = bgm.key || null;
       const speech = timeline ? { present: true, reason: '用你自己的口播稿', by: 'custom' } : combineSpeech(speechDet, analysis?.narration);
       if (!speech.present && sentences.length) ctx.log(`按「没有口播」处理（${speech.reason}）：不写口播文案、不配音，成片只配背景音乐`);
+      // 留给「再做一条」：这次按什么规则、什么类型看的，用到第几秒
+      await ctx.step('read_meta', async () => ({ v: READ_VERSION, type: (await vtypeJob)?.key || '', useLen }));
       const storyboard = {
         source: { itemId: item.id, durationSec: meta.duration, width: meta.width, height: meta.height, fps: meta.fps, hasAudio: meta.hasAudio, storageKey: manifest.sourceKey, coverKey: manifest.coverKey, bgmKey, bgmFallback: bgm.fallback || '', bgmCheckKey: bgm.checkKey || null },
         // 截短的作品：截点之后原片的字不要

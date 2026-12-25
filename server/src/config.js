@@ -132,6 +132,7 @@ export function loadConfig(overrides = {}) {
     ark: { apiKey: env('ARK_API_KEY'), baseUrl: env('ARK_BASE_URL', 'https://ark.cn-beijing.volces.com/api/v3') },
     video: {
       providers: mock ? ['mock'] : env('VIDEO_PROVIDERS', 'happywan') /* 2026-12-18 用户定：全部走万相（HappyWan），不再用 Seedance */.split(',').map((s) => s.trim()).filter(Boolean),
+      stylingConcurrency: Math.max(1, Math.min(10, int('STYLING_CONCURRENCY', 6))), // 定妆照同时出几张（D103，原来固定 3）；上游限流就调小
       seedanceModel: env('SEEDANCE_MODEL', 'doubao-seedance-2-5-260628'),
       resolution: env('SEEDANCE_RESOLUTION', '720p'),
       seedancePrice: float('SEEDANCE_PRICE_PER_SEC_YUAN', 1.83),
@@ -184,6 +185,7 @@ export function loadConfig(overrides = {}) {
     },
     asr: { provider: pick('ASR_PROVIDER', 'paraformer'), paraformerModel: env('PARAFORMER_MODEL', 'paraformer-v2'), volcAppId: env('VOLC_SPEECH_APPID'), volcToken: env('VOLC_SPEECH_TOKEN') },
     tts: {
+      concurrency: Math.max(1, Math.min(6, int('TTS_CONCURRENCY', 3))), // 同时配几句（D103，原来一句一句配）；1 = 恢复旧做法
       provider: pick('TTS_PROVIDER', 'volc'), volcCluster: env('VOLC_TTS_CLUSTER', 'volcano_tts'), volcVoice: env('VOLC_TTS_VOICE', 'zh_female_vv_uranus_bigtts'),
       volcResourceId: env('VOLC_TTS_RESOURCE_ID', 'seed-tts-2.0'), // 豆包语音合成 2.0
       // 照参考声音念稿子（人物有说话视频时的配音，D96）：火山方舟 Seed-Audio-1.5「音频参考」；官方价格未公布，按第三方约 1 元/分钟保守记 1.2
@@ -234,6 +236,7 @@ export function loadConfig(overrides = {}) {
     //   waitSavedSec：等确认页/后台预取把原视频存好的最长时间，等不到就当场自己下（默认 90 秒）
     //   clientPrepSec：走电脑客户端下载+预处理的最长时间；客户端不在线会直接报错，不再干等（默认 10 分钟）
     analyze: {
+      reuse: env('ANALYZE_REUSE', 'on') !== 'off', // 「再做一条」直接用上一条看过的原片和结果（D103）
       waitSavedSec: Math.max(0, Math.min(600, int('ANALYZE_WAIT_SAVED_SEC', 90))),
       clientPrepSec: Math.max(60, Math.min(1800, int('ANALYZE_CLIENT_PREP_SEC', 600))),
     },

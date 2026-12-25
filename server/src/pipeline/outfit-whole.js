@@ -4,10 +4,12 @@
 //   → ③ Seedream 每套出一张定妆照（影棚背景，只定样子）→ ④ 都出好直接往下做，不等客户确认（2026-12-25，D102）
 //   → ⑤ 万相整条一次生成（参考原片，只换开头动作、衣服妆造、背景材质颜色，其余逐帧照原片）→ ⑥ 合成时转 30 帧。
 import { join } from 'node:path';
+import { mkdirSync } from 'node:fs';
 import { now } from '../db/index.js';
 import { ERR } from '@lj/shared';
 import { NonRetryableError } from '../queue/index.js';
 import { extractFrame, ffmpeg } from '@lj/media';
+import { mapLimit } from './parallel.js';
 
 /** 判定：认出 ≥4 套、或换装后的每套平均不到 2 秒；整条 ≤45 秒（万相一次最长 45 秒）。OUTFIT_WHOLE=off 关掉 */
 export function isBeatOutfit(looks, total, { enabled = true, maxSec = 45 } = {}) {
@@ -81,6 +83,23 @@ async function faceCrop(S, ctx, srcFile, out, label) {
   } catch (e) { ctx.warn(`人脸位置没认出来，用原图：${e.message}`); return srcFile; }
 }
 
+/** 同时下载的素材各放各的子目录：不同素材可能同名，放一起会互相盖掉 */
+const subDir = (dir, name) => { const d = join(dir, `src_${name}`); mkdirSync(d, { recursive: true }); return d; };
+
+/** 定妆照的人物参考：两张头肩近照 */
+async function personPhotos(S, ctx, p, sb, dir) {
+  const pr = p.person?.portraitId ? S.db.get('SELECT asset_ids FROM portraits WHERE id=?', p.person.portraitId) : null;
+  const aids = pr ? JSON.parse(pr.asset_ids || '[]').slice(0, 2) : [];
+  let refs;
+  if (aids.length) refs = await Promise.all(aids.map(async (aid, i) => faceCrop(S, ctx, await S.localCopy(S.asset(aid).storage_key, subDir(dir, `person_${i}`)), join(dir, `face_${i}.jpg`), '定妆照')));
+  else {
+    const src = await S.localCopy(sb.source.storageKey, subDir(dir, 'orig'));
+    const f = await extractFrame(src, 0.5, join(dir, 'orig_face.jpg'), { width: 1080 });
+    refs = [await faceCrop(S, ctx, f, join(dir, 'face_0.jpg'), '定妆照')];
+  }
+  return refs.length === 1 ? [refs[0], refs[0]] : refs;
+}
+
 /** 衣服图去掉人脸：从脸的下边缘往下裁（男模穿的衣服也只留衣服，免得把人换成男的）；没有脸就原图 */
 async function garmentCrop(S, ctx, srcFile, out) {
   try {
@@ -109,6 +128,23 @@ export function stylingHandler(S) {
       try {
         const apps = appearances(sb.looks);
         const map = p.look_map?.items || {};
+        // 0. 人物头肩照、衣服图去脸都要先认一次人脸：和「想造型方案」互不依赖，现在就一起起头（D103）
+        const refsJob = personPhotos(S, ctx, p, sb, dir);
+        refsJob.catch(() => {}); // 错误在下面用到时抛
+        const garments = new Map();
+        const garmentOf = (productId) => {
+          if (!garments.has(productId)) {
+            const aid = S.productSnapshot(p.account_id, productId)?.assetIds?.[0];
+            const job = aid ? S.localCopy(S.asset(aid).storage_key, subDir(dir, productId)).then((f) => garmentCrop(S, ctx, f, join(dir, `garment_${productId}.jpg`))) : Promise.resolve(null);
+            job.catch(() => {});
+            garments.set(productId, job);
+          }
+          return garments.get(productId);
+        };
+        const wearing = p.styling?.looks?.length
+          ? p.styling.looks.filter((x) => x.imageStatus === 'pending' && x.kind === 'product').map((x) => x.productId)
+          : sb.looks.items.map((x) => map[x.id]).filter((b) => b?.kind === 'product').map((b) => b.productId);
+        const warm = mapLimit([...new Set(wearing)], 4, async (id) => { try { await garmentOf(id); } catch (_) {} });
         // 1. 方案（只做一次；客户改过的文字不覆盖）
         let st = p.styling;
         if (!st?.looks?.length) {
@@ -137,18 +173,8 @@ export function stylingHandler(S) {
           ctx.log(`造型方案好了：开头动作「${st.opening.slice(0, 40)}…」，背景「${st.scene.slice(0, 40)}…」`);
         }
         // 2. 定妆照参考：人物两张头肩照（指定了人物用他的照片，没指定用原片里的人）
-        const refs = [];
-        const pr = p.person?.portraitId ? S.db.get('SELECT asset_ids FROM portraits WHERE id=?', p.person.portraitId) : null;
-        const pAssets = pr ? JSON.parse(pr.asset_ids || '[]').slice(0, 2) : [];
-        if (pAssets.length) {
-          for (const [i, aid] of pAssets.entries()) refs.push(await faceCrop(S, ctx, await S.localCopy(S.asset(aid).storage_key, dir), join(dir, `face_${i}.jpg`), '定妆照'));
-        } else {
-          const src = await S.localCopy(sb.source.storageKey, dir);
-          const f = await extractFrame(src, 0.5, join(dir, 'orig_face.jpg'), { width: 1080 });
-          refs.push(await faceCrop(S, ctx, f, join(dir, 'face_0.jpg'), '定妆照'));
-        }
-        if (refs.length === 1) refs.push(refs[0]);
-        // 3. 每套一张定妆照（并发 3）：处理所有「等着出」的；客户中途又点了重出，做完这一轮接着做（同一个任务，不并行写）
+        const refs = await refsJob;
+        // 3. 每套一张定妆照（同时出 stylingConcurrency 张，默认 6）：处理所有「等着出」的；客户中途又点了重出，做完这一轮接着做（同一个任务，不并行写）
         let done = 0; let total = 0;
         const one = async (lk) => {
           const setLook = (patch) => { const cur = S.project(pid).styling; save({ looks: cur.looks.map((y) => (Number(y.lookId) === Number(lk.lookId) ? { ...y, ...patch } : y)) }); };
@@ -158,9 +184,8 @@ export function stylingHandler(S) {
             const files = [...refs];
             let garment = false;
             if (lk.kind === 'product') {
-              const snap = S.productSnapshot(p.account_id, lk.productId);
-              const aid = snap?.assetIds?.[0];
-              if (aid) { files.push(await garmentCrop(S, ctx, await S.localCopy(S.asset(aid).storage_key, dir), join(dir, `garment_${lk.lookId}.jpg`))); garment = true; }
+              const g = await garmentOf(lk.productId);
+              if (g) { files.push(g); garment = true; }
             }
             const cur = S.project(pid).styling.looks.find((y) => Number(y.lookId) === Number(lk.lookId));
             const prompt = lookbookPrompt({ outfit: cur.outfit, garment, styleText: cur.styleText });
@@ -181,8 +206,9 @@ export function stylingHandler(S) {
           const q = S.project(pid).styling.looks.filter((x) => x.imageStatus === 'pending');
           if (!q.length) break;
           total += q.length;
-          await Promise.all([0, 1, 2].map(async () => { while (q.length) await one(q.shift()); }));
+          await mapLimit(q, S.cfg.video?.stylingConcurrency ?? 6, one); // 余额不足时不再起新的，等在出的几张收完再停
         }
+        await warm;
         st = save({ status: S.project(pid).styling.looks.every((x) => x.imageStatus === 'ready') ? 'ready' : 'partial' });
         // 4. 都出好了：调度任务（make）自己往下做。之前因为有几张没出来停着的，这里叫它接着做
         if (st.status === 'ready' && !st.confirmedAt && S.project(pid).settings.needStyling) S.flow.stylingReady(pid);

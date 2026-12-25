@@ -21,6 +21,7 @@ import { wholeOutfitRequest } from './outfit-whole.js';
 import { productSlot, wholeProductPrompt } from './product-whole.js';
 import { speechSegPlan, speechScene, speechPersonRefs, speechPrompt } from './speech-plan.js';
 import { eraseBoxesFor } from './text-plan.js';
+import { allDone } from './parallel.js';
 
 /** 没选背景图时背景怎么处理：客户选了「保持原视频的背景」→ keep；否则按全局（默认 similar：换成相近场景） */
 export const sceneModeOf = (S, p) => (p?.settings?.sceneKeep ? 'keep' : S.cfg.videoPrompt?.sceneMode || 'similar');
@@ -1317,10 +1318,11 @@ export function renderHandler(S) {
         ctx.log(`开始做 ${todo.length} 段`);
         return { n: todo.length };
       });
-      await ctx.step('contracts', async () => {
-        // 商品换物整条生成（D100）：提示词是固定结构，不用再逐段让 AI 写替换要求（以前写了也只存档、不发给视频模型）
-        if (p.storyboard.productWhole) {
-          for (const s of all) setSeg(S, s.id, { contract: { change: '整条一次把原视频里的产品换成你选的产品' } });
+      // 逐段替换要求和文字契约互不依赖，同时写（D103）
+      const contracts = ctx.step('contracts', async () => {
+        // 整条一次生成（商品换物 D100 / 卡点变装 D94）：提示词是固定结构，不用再逐段让 AI 写替换要求（以前写了也只存档、不发给视频模型）
+        if (p.storyboard.productWhole || p.storyboard.outfitWhole) {
+          for (const s of all) setSeg(S, s.id, { contract: { change: p.storyboard.outfitWhole ? '整条一次换成你选的衣服和配好的造型' : '整条一次把原视频里的产品换成你选的产品' } });
           return true;
         }
         ctx.progress(0.03, 'AI 为每一段写好替换要求');
@@ -1331,7 +1333,7 @@ export function renderHandler(S) {
         return true;
       });
       // 逐段文字契约：原片每处屏幕文字 保留 / 替换 / 删除（换说法保留原意、换成客户的产品，违禁词过滤）
-      await ctx.step('textContract', async () => {
+      const textContract = ctx.step('textContract', async () => {
         const texts = p.storyboard.texts || [];
         if (!texts.length) { S.patchSettings(p.id, { textContract: [] }); return 0; }
         // 2026-12-17：只换口播稿、没有产品 → 标题/花字一律照抄原文（不交给 AI 换说法），原字幕删掉（按新稿子出字幕）
@@ -1360,6 +1362,7 @@ export function renderHandler(S) {
         for (const s of all) setSeg(S, s.id, { text_contract: textsInSegment(items, s) });
         return items.length;
       });
+      await allDone(contracts, textContract);
       S.updateProject(p.id, { stage: 'preview' });
       let relayKey = null;
       // 2026-12-18 同时生成：第 1 个还没好的段先单独做（定下新背景），其余段一起提交、不再一段等一段；

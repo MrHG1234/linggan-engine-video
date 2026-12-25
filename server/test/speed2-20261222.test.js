@@ -114,14 +114,15 @@ test('SPEED2-4 analyze.js：overlaysJob / 三路并发 / mapLimit 切段的结�
   assert.equal((src.match(/const timeline = analysisTimeline/g) || []).length, 1, 'timeline 只声明一次');
   assert.ok(src.indexOf('const useLen = timeline?.mode') < overlaysStart, 'useLen 在起 overlaysJob 之前算好');
 
-  // ② textTiming 与风格锚 / 穿搭在同一个 Promise.all 并发（风格锚用 spansApplied 闸门等 span 写回后再读 collectTexts）
+  // ② textTiming / 风格锚 / 穿搭都先起头；2026-12-25（D103）起主链路只等穿搭，另外两步拼分镜前再收（风格锚用 spansApplied 闸门等 span 写回后再读 collectTexts）
   const spansAt = src.indexOf("const spansP = ctx.step('textTiming'");
   const appliedAt = src.indexOf('const spansApplied = spansP.then(');
-  const styleAt = src.indexOf("const styleData = ctx.step('style'");
-  const looksAt = src.indexOf("const looks0 = ctx.step('looks'");
-  const allAt = src.indexOf('const [spans, styleRes, looksRes] = await Promise.all([spansApplied, styleData, looks0])');
+  const styleAt = src.indexOf("const styleData = onceStep(ctx, 'style'");
+  const looksAt = src.indexOf('const looks0 = looksEarly.then(');
+  const allAt = src.indexOf('const [styleRes] = await Promise.all([styleData, spansApplied])');
   assert.ok(spansAt > 0 && appliedAt > 0 && styleAt > 0 && looksAt > 0 && allAt > 0, '三步都先起头再统一 await');
-  assert.ok(spansAt < allAt && styleAt < allAt && looksAt < allAt, '三个 promise 都在同一个 Promise.all 之前发起');
+  assert.ok(spansAt < allAt && styleAt < allAt && looksAt < allAt, '三个 promise 都在收结果之前发起');
+  assert.ok(src.indexOf('await looks0') > looksAt && src.indexOf('await looks0') < src.indexOf("ctx.step('semantic'") && allAt > src.indexOf("ctx.step('semantic'"), '切段只等穿搭，不等风格锚');
   assert.ok(src.indexOf('await spansApplied;') > styleAt && src.indexOf('await spansApplied;') < allAt, '风格锚在取 collectTexts 之前等 span 写回');
 
   // ③ measureTextSpans 逐条量灰度图改用 mapLimit(list, 3, ...)

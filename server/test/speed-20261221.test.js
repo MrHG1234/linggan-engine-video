@@ -105,9 +105,9 @@ test('SPEED-7 分轨改成异步后不会重复扣费：同一任务同一步在
 
 test('SPEED-8 mapLimit fail-fast：一个抛错就不再起新的，且抛出的是第一个错', async () => {
   const { readFileSync } = await import('node:fs');
-  const analyze = readFileSync(join(process.cwd(), 'server', 'src', 'pipeline', 'analyze.js'), 'utf8');
+  const analyze = readFileSync(join(process.cwd(), 'server', 'src', 'pipeline', 'parallel.js'), 'utf8'); // 2026-12-25 从 analyze.js 挪出来
   const textPlan = readFileSync(join(process.cwd(), 'server', 'src', 'pipeline', 'text-plan.js'), 'utf8');
-  for (const [name, src] of [['analyze.js', analyze], ['text-plan.js', textPlan]]) {
+  for (const [name, src] of [['parallel.js', analyze], ['text-plan.js', textPlan]]) {
     assert.match(src, /async function mapLimit[\s\S]{0,400}while \(i < list\.length && !err\)/, `${name} 的并发在出错后停止起新任务`);
     assert.match(src, /if \(err\) throw err;/, `${name} 把第一个错抛给调用方`);
   }

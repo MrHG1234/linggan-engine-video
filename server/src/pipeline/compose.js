@@ -16,6 +16,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERR as ERR2, splitSubtitles } from '@lj/shared';
 import { buildTextPlan, burnPlan } from './text-plan.js';
+import { mapLimit } from './parallel.js';
 
 // 系统加字用的素材（红色手绘箭头、彩带纸屑透明视频）
 const FX_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../assets/overlay');
@@ -69,15 +70,20 @@ export function voiceHandler(S) {
             talkRef = await S.modelUrl(t.voiceKey);
           }
           const prev = sc.voice?.lines || [];
-          const out = [];
-          let fresh = 0;
-          for (let i = 0; i < sc.lines.length; i++) {
-            const l = sc.lines[i];
-            if (!l.text) continue;
+          // 已经配好的直接用，其余的同时配几句（D103；原来一句等一句）。每句互不影响，位置在后面按真实时长统一排
+          const done = new Map();
+          const todo = [];
+          sc.lines.forEach((l, i) => {
+            if (!l.text) return;
             const h = voiceLineHash(l.text, voiceId, speed);
             const cached = prev.find((x) => x.index === i && x.hash === h);
-            if (cached) { out.push(cached); continue; }
-            ctx.progress(0.1 + 0.8 * (i / sc.lines.length), `配音 ${i + 1}/${sc.lines.length}`);
+            if (cached) done.set(i, cached); else todo.push({ l, i, h });
+          });
+          const inOrder = (m) => [...m.values()].sort((a, b) => a.index - b.index);
+          let fresh = 0;
+          await mapLimit(todo, S.cfg.tts.concurrency ?? 3, async ({ l, i, h }) => {
+            ctx.checkCancel?.();
+            ctx.progress(0.1 + 0.8 * (done.size / sc.lines.length), `配音 ${done.size + 1}/${sc.lines.length}`);
             S.precheck(p, talkRef ? (l.text.length / 4 / 60) * (S.cfg.tts.seedAudio?.pricePerMin ?? 1.2) : (l.text.length / 10000) * 5, '配音');
             const r = talkRef ? await S.providers.tts.synthesizeRef({ text: l.text, refUrl: talkRef, speed }) : await S.providers.tts.synthesize({ text: l.text, voice: ttsVoice, speed });
             S.recordCost(ctx, r.cost, { kind: 'tts', note: `配音第 ${i + 1} 句`, label: '配音' });
@@ -89,11 +95,12 @@ export function voiceHandler(S) {
             const file = raw;
             const key = `${S.keyPrefix(p.account_id, p.id)}/voice/l${i}_${h}.${file.split('.').pop()}`;
             await S.putFile(key, file);
-            out.push({ index: i, hash: h, key, start: l.start, duration: Math.round(dur * 1000) / 1000 });
+            done.set(i, { index: i, hash: h, key, start: l.start, duration: Math.round(dur * 1000) / 1000 });
             fresh++;
             // 每配好一句就落库（已扣过积分）：中途余额不足 / 出错后续做，前面配好的直接复用，不重配不重扣
-            S.db.run('UPDATE scripts SET voice=? WHERE id=?', { voiceId, speed, lines: [...out, ...prev.filter((x) => x.index > i)], at: now() }, sc.id);
-          }
+            S.db.run('UPDATE scripts SET voice=? WHERE id=?', { voiceId, speed, lines: inOrder(new Map([...prev.map((x) => [x.index, x]), ...done])), at: now() }, sc.id);
+          });
+          const out = inOrder(done);
           S.db.run('UPDATE scripts SET voice=? WHERE id=?', { voiceId, speed, lines: out, at: now() }, sc.id);
           // 按真实时长原速重排每句位置，定成片多长、片尾要不要续拍
           const tl = applyVoiceTimeline(S, p.id);

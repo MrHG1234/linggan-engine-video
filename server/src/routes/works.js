@@ -845,7 +845,7 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     S.applyBrief(pid, p.briefRaw);
     if (bm) {
       const bid = newId('bm');
-      db.run('INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,scores,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', bid, pid, p.account_id, bm.platform, bm.item_id, { ...j(bm.item, {}), saved: undefined }, 1, bm.reason, bm.scores, 'selected', now());
+      db.run('INSERT INTO benchmarks(id,project_id,account_id,platform,item_id,item,rank,reason,scores,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', bid, pid, p.account_id, bm.platform, bm.item_id, { ...j(bm.item, {}), saved: undefined, reuse: { projectId: p.id, benchmarkId: bm.id } }, 1, bm.reason, bm.scores, 'selected', now());
       S.updateProject(pid, { selected_benchmark_id: bid });
     } else S.flow.keywords(pid);
     return { projectId: pid };

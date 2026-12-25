@@ -81,8 +81,8 @@ test('OPT-A4-2 detectLooks 行为：图按 frames 顺序送给 AI（即使下载
 test('OPT-B2-1 风格锚：复用逐镜头看图缓存的帧 dataURL；短视频（≤6 秒）自适应 3 帧；styleFrames 仍可配', () => {
   const src = analyzeSrc();
   assert.match(src, /const frameUrl = \(S, cache, key, dir, maxEdge = 1280\) =>|function frameUrl\(S, cache, key, dir, maxEdge = 1280\)/, '有复用缓存的取帧函数');
-  const styleAt = src.indexOf("const styleData = ctx.step('style'");
-  const styleBody = src.slice(styleAt, src.indexOf('const looks0 = ctx.step', styleAt));
+  const styleAt = src.indexOf("const styleData = onceStep(ctx, 'style'");
+  const styleBody = src.slice(styleAt, src.indexOf('const looks0 = looksEarly', styleAt));
   assert.match(styleBody, /for \(const k of \['mid', 'first', 'last'\]\) if \(kf\[k\] && frameCache\.has\(kf\[k\]\)\) return kf\[k\];/, '优先选已经在缓存里的帧（省一次下载/缩放）');
   assert.match(styleBody, /const want = Math\.max\(3, Math\.min\(10, S\.cfg\.vision\.styleFrames \|\| 6\)\);/, '仍然读 cfg.vision.styleFrames（默认 6，夹 3~10）');
   assert.match(styleBody, /const effWant = meta\.duration <= 6 \? Math\.min\(want, 3\) : want;/, '≤6 秒的短片抽 3 帧；更长的不减');
