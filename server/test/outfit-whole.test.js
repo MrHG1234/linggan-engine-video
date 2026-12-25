@@ -71,7 +71,7 @@ test('WHOLE-3：真 ffmpeg：整条生成的视频合成时原样保留——帧
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('WHOLE-4：造型方案 → 每套一张定妆照 → 等确认；改了造型文字重出这一张；都出好才能确认，确认后接着做', { skip: !process.env.FFMPEG_PATH }, async () => {
+test('WHOLE-4：造型方案 → 每套一张定妆照；改了造型文字重出这一张；都出好才能确认，确认后接着做', { skip: !process.env.FFMPEG_PATH }, async () => {
   process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'lj-whole-'));
   process.env.PROVIDER_MODE = 'mock';
   process.env.LJ_SKIP_DOTENV = '1';
@@ -114,12 +114,12 @@ test('WHOLE-4：造型方案 → 每套一张定妆照 → 等确认；改了造
   assert.ok(p.styling.looks.every((x) => x.imageStatus === 'ready' && x.imageKey), JSON.stringify(p.styling.looks.map((x) => x.imageStatus)));
   assert.ok(p.styling.scene && p.styling.opening, '有背景改动和开头动作');
   assert.match(p.styling.looks[1].styleText, /发型：/);
-  assert.equal(p.settings.needStyling, true, '出好后停下来等确认');
+  assert.ok(!p.settings.needStyling, '出好不停下来等确认（D102，由调度任务直接往下做）');
   assert.ok(db.all("SELECT * FROM cost_ledger WHERE project_id='prj_w' AND kind='image'").length >= 5, '定妆照每张记一笔');
 
   const cookie = { cookie: `lj_session=${auth.createSession('acc_w')}` };
   const view = JSON.parse((await app.inject({ method: 'GET', url: '/api/projects/prj_w', headers: cookie })).body).project.styling;
-  assert.equal(view.waiting, true); assert.equal(view.looks.length, 5); assert.ok(view.looks.every((x) => x.imageUrl));
+  assert.equal(view.waiting, false); assert.equal(view.looks.length, 5); assert.ok(view.looks.every((x) => x.imageUrl));
   // 改第 3 套的造型文字 → 这张变成等着出；没出好不能确认
   let r = await app.inject({ method: 'POST', url: '/api/projects/prj_w/styling/looks/3', headers: cookie, payload: { styleText: '发型：高马尾\n妆容：红唇\n发饰和首饰：无\n鞋子：黑靴' } });
   assert.equal(r.statusCode, 200);

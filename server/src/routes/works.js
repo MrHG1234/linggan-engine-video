@@ -77,7 +77,7 @@ export function workStatus(S, p) {
   if (st === 'expired') return { key: 'done', text: '已过期' };
   if (p.settings?.paused) return { key: 'paused', text: '已暂停' };
   if (p.settings?.needLooks) return { key: 'making', text: '等你给每套衣服选产品', looks: true };
-  if (p.settings?.needStyling) return { key: 'making', text: '等你确认造型（定妆照）', styling: true }; // 不算暂停：点「继续做」解决不了，要去制作页选
+  if (p.settings?.needStyling) return { key: 'making', text: '定妆照等你看一下', styling: true }; // 不算暂停：点「继续做」解决不了，要去制作页选
   const segs = S.db.all('SELECT status FROM segments WHERE project_id=?', p.id);
   const ok = segs.filter((x) => x.status === 'preview_ready').length;
   if (segs.length && ok === segs.length) return { key: 'making', text: '每段都好了 · 可以合成成片' };
@@ -745,7 +745,7 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
     S.flow.styling(p.id);
     return { project: await projectView(S, p.id) };
   });
-  /** 确认造型：开始做视频 */
+  /** 接着做视频：正常情况出好就自动往下走（D102），这里留给停下来的作品 */
   app.post('/api/projects/:id/styling/confirm', async (req) => {
     const p = own(req);
     assertNotFinalizing(p);

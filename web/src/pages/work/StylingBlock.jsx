@@ -1,4 +1,4 @@
-// 卡点变装整条生成（2026-12-18 D94）：造型方案 + 每套一张定妆照，客户确认后才开始做视频。
+// 卡点变装整条生成（2026-12-18 D94）：造型方案 + 每套一张定妆照，出好直接做视频，不用确认（D102）；有哪张没出来才停下来。
 // 每套的造型文字（发型 / 妆容 / 发饰 / 鞋子）可以改了再出这张；背景改动和开头动作的文字也能改（只影响视频，没有图）。
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Sparkles, Loader2 } from 'lucide-react';
@@ -25,7 +25,7 @@ export default function StylingBlock({ p, reload, finalizing, defaultOpen = true
           <b style={{ fontSize: 15 }}>造型方案（定妆照）</b>
           <span className="tag lav">{S.busy ? '正在出' : '等开始'}</span>
         </div>
-        <div className="xs faint" style={{ marginTop: 6 }}>卡点变装会整条一次生成：先按每套衣服配好发型、妆容、发饰和鞋子，出一张定妆照给你确认，再开始做视频。</div>
+        <div className="xs faint" style={{ marginTop: 6 }}>卡点变装会整条一次生成：先按每套衣服配好发型、妆容、发饰和鞋子，出一张定妆照，出好直接开始做视频。</div>
       </div>
     );
   }
@@ -46,8 +46,8 @@ export default function StylingBlock({ p, reload, finalizing, defaultOpen = true
     try { await post(`/api/projects/${p.id}/styling/confirm`, {}); reload(); toast({ kind: 'success', title: '好的，开始生成视频' }); }
     catch (e) { toastError(e); }
   };
-  const status = S.waiting ? <span className="tag hard">等你确认</span>
-    : S.confirmed ? <span className="tag easy">已确认</span>
+  const status = S.waiting ? <span className="tag hard">等你看一下</span>
+    : S.confirmed ? <span className="tag easy">已用上</span>
       : busyN ? <span className="tag lav">正在出 {busyN} 张</span> : null;
   const textChanged = scene !== (S.scene || '') || opening !== (S.opening || '');
 
@@ -62,7 +62,7 @@ export default function StylingBlock({ p, reload, finalizing, defaultOpen = true
       {open && <>
         <div className="xs faint" style={{ margin: '6px 0 10px' }}>
           {S.confirmed ? '视频按这套造型在做。改了文字或重出了定妆照，要在分段上点「重做这段」才会用上。'
-            : '整条视频只换三样：开头的动作、每套的衣服和妆造、背景的细节；镜头、走位、节奏和转场都照原视频。每套的造型文字都能改，改了点「按这个重出」（每张约 0.25 元）。都满意了再确认，确认后才开始做视频。'}
+            : '整条视频只换三样：开头的动作、每套的衣服和妆造、背景的细节；镜头、走位、节奏和转场都照原视频。每套的造型文字都能改，改了点「按这个重出」（每张约 0.25 元）。都出好会自动开始做视频。'}
         </div>
         <div className="styl-text">
           <label className="xs faint">背景的小改动（空间和明暗照原视频，只改这些细节）</label>
@@ -89,9 +89,9 @@ export default function StylingBlock({ p, reload, finalizing, defaultOpen = true
             );
           })}
         </div>
-        {!S.confirmed && <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-          {!ready && <span className="xs faint">定妆照都出好了才能确认</span>}
-          <AsyncButton size="sm" variant="primary" disabled={!ready || finalizing} onClick={confirm}>确认造型，开始生成视频</AsyncButton>
+        {S.waiting && <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+          {!ready && <span className="xs faint">没出来的改一下再出，都出好会自动接着做</span>}
+          <AsyncButton size="sm" variant="primary" disabled={!ready || finalizing} onClick={confirm}>就用这些，开始做视频</AsyncButton>
         </div>}
       </>}
     </div>

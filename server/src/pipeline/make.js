@@ -57,7 +57,8 @@ export function makeHandler(S) {
         wait(3000, '等原视频处理好');
       }
       // 1.5 变装视频（2026-12-17）：原片换了几套衣服，就要几件产品。
-      //     @ 的产品够 → 按顺序自动对好往下做（制作页上还能改）；不够 → 停在这里等客户补，做视频的钱一分没花。
+      //     @ 的产品够 → 按顺序自动对好往下做（制作页上还能改）；不够 → 看原视频时已经裁成只做前几套（trimLooks，D102），到这里也是够的。
+      //     只有裁完看不出换装（只 @ 了 1 件、又没有「变装前」那套）才停在这里等客户补，做视频的钱一分没花。
       {
         const cur = S.project(pid);
         const looks = cur.storyboard?.looks;
@@ -69,14 +70,15 @@ export function makeHandler(S) {
             const need = looks.items.filter((x) => x.role !== '变装前').length;
             if (!cur.settings.needLooks) {
               S.patchSettings(pid, { needLooks: true });
-              S.notify(cur.account_id, { projectId: pid, kind: 'action', title: `这条视频换了 ${looks.items.length} 套衣服，你选了 ${have} 件`, body: '给每一套选好穿哪件再继续；还没开始做视频，不会扣做视频的积分。' });
+              S.notify(cur.account_id, { projectId: pid, kind: 'action', title: `这条视频换了 ${looks.items.length} 套衣服，你选了 ${have} 件`, body: '衣服太少，做不出换装的效果。给每一套选好穿哪件再继续；还没开始做视频，不会扣做视频的积分。' });
             }
             ctx.progress(0.1, `等你给每套衣服选产品（需要 ${need} 件，已选 ${have} 件）`);
             ctx.waitFor('looks');
           }
         }
       }
-      // 1.6 卡点变装整条一次生成（2026-12-18 D94）：先出造型方案和每套一张定妆照，停下来等客户确认（可改提示词、单张重出），确认后才做视频
+      // 1.6 卡点变装整条一次生成（2026-12-18 D94）：先出造型方案和每套一张定妆照，都出好了直接做视频，不等客户确认（2026-12-25 用户定，D102）。
+      //     有哪张没出来：自动再出一次；还不行才停下来，客户在制作页改好、都出齐后自动接着做。
       {
         const cur = S.project(pid);
         if (cur.storyboard?.outfitWhole && !cur.styling?.confirmedAt) {
@@ -89,9 +91,25 @@ export function makeHandler(S) {
             ctx.progress(0.1, '正在出造型方案和定妆照');
             wait(5000, '出定妆照');
           }
-          if (!S.project(pid).settings.needStyling) S.patchSettings(pid, { needStyling: true });
-          ctx.progress(0.12, '等你确认造型（定妆照）');
-          ctx.waitFor('styling');
+          const bad = st.looks.filter((x) => x.imageStatus !== 'ready');
+          if (bad.length && !ctx.getStep('stylingRetried')) {
+            ctx.setStep('stylingRetried', true);
+            ctx.log(`${bad.length} 张定妆照没出来，再出一次`);
+            S.updateProject(pid, { styling: { ...st, looks: st.looks.map((x) => (x.imageStatus === 'ready' ? x : { ...x, imageStatus: 'pending', error: null })) } });
+            S.flow.styling(pid);
+            wait(5000, '出定妆照');
+          }
+          if (bad.length) {
+            if (!cur.settings.needStyling) {
+              S.patchSettings(pid, { needStyling: true });
+              S.notify(cur.account_id, { projectId: pid, kind: 'action', title: `有 ${bad.length} 张定妆照没出来`, body: '改一下那几套的造型文字再出一次，都出好会自动接着做；还没开始做视频，不会扣做视频的积分。' });
+            }
+            ctx.progress(0.12, `有 ${bad.length} 张定妆照没出来，等你看一下`);
+            ctx.waitFor('styling');
+          }
+          S.updateProject(pid, { styling: { ...st, confirmedAt: Date.now() } });
+          if (cur.settings.needStyling) S.patchSettings(pid, { needStyling: false });
+          ctx.log(`${st.looks.length} 张定妆照都好了，直接开始做视频`);
         }
       }
       // 2. 形象预览：开关开着才出（点了开始制作即视为确认）；开关默认关，记成 skipped 直接往下走

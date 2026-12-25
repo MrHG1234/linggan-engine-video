@@ -679,9 +679,9 @@ export function assColor(hex, alpha = 0) {
 
 /**
  * 花字（屏幕文字）→ ASS 事件。位置/大小/颜色/描边/底框/动效由调用方给出（2026-12-08 拍板 P7：全片统一按风格锚排版，不再逐处照抄原片）。
- * item: { text, start, end, box:{x,y,w,h}(0~1), color, stroke, bg, bold, anim: none|pop|zoom|fade|slide|typewriter }
+ * item: { text, start, end, box:{x,y,w,h}(0~1), color, stroke, bg, bold, exact?: 照框反推字号（可多行）, anim: none|pop|zoom|fade|slide|typewriter }
  */
-export function overlayEvents(items, { width = 1080, height = 1920 } = {}) {
+export function overlayEvents(items, { width = 1080, height = 1920, font = '' } = {}) {
   const ts = (s) => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60; return `${h}:${String(m).padStart(2, '0')}:${sec.toFixed(2).padStart(5, '0')}`; };
   const esc = (t) => String(t).replace(/\\/g, '＼').replace(/[{}]/g, '').replace(/\n/g, '\\N');
   const out = [];
@@ -691,8 +691,16 @@ export function overlayEvents(items, { width = 1080, height = 1920 } = {}) {
     const cx = Math.round((b.x + b.w / 2) * width), cy = Math.round((b.y + b.h / 2) * height);
     // 字号：按原框高，且一行放得下（字数多时缩小），保证不出画
     const n = Math.max(1, [...String(it.text)].length);
-    const fs = Math.max(24, Math.min(Math.round(b.h * height * 0.82), Math.round((b.w * width) / n * 0.95), Math.round(height / 12)));
-    const base = `\\an5\\pos(${cx},${cy})\\fs${fs}\\c${assColor(it.color || '#FFFFFF')}\\3c${assColor(it.stroke || '#000000')}\\bord${it.stroke === 'none' ? 0 : Math.max(2, Math.round(fs / 14))}${it.bold === false ? '' : '\\b1'}`;
+    let fs = Math.max(24, Math.min(Math.round(b.h * height * 0.82), Math.round((b.w * width) / n * 0.95), Math.round(height / 12)));
+    let bord = Math.max(2, Math.round(fs / 14));
+    // exact：照原片的框放回去（可以有多行）。字号 fs 的中文字实际宽 = k·fs（思源黑体 0.69、微软雅黑 0.76）、行距 = fs，按框反推，大小才和原片一样
+    if (it.exact) {
+      const k = /yahei|雅黑/i.test(font) ? 0.76 : 0.69;
+      const rows = String(it.text).split('\n'); const em = Math.max(1, ...rows.map((r) => [...r].reduce((s, c) => s + (c.codePointAt(0) < 0x2000 ? 0.55 : 1), 0)));
+      fs = Math.max(24, Math.round(Math.min((b.h * height) / (rows.length - 0.28), (b.w * width) / (em * k), height / 12)));
+      bord = Math.max(2, Math.round((fs * k) / 18));
+    }
+    const base = `\\an5\\pos(${cx},${cy})\\fs${fs}\\c${assColor(it.color || '#FFFFFF')}\\3c${assColor(it.stroke || '#000000')}\\bord${it.stroke === 'none' ? 0 : bord}${it.bold === false ? '' : '\\b1'}`;
     const style = it.bg ? 'Box' : 'Flower';
     const bgTag = it.bg ? `\\3c${assColor(it.bg)}` : '';
     const anim = {
@@ -719,7 +727,7 @@ export function overlayEvents(items, { width = 1080, height = 1920 } = {}) {
 /** 生成 ASS：配音字幕（底部，或按全片统一的位置）+ 花字叠加。subtitleStyle 不传时和原来逐字节一致 */
 export function buildAss(cues, { width = 1080, height = 1920, font = 'Sans', fontSize = 64, overlays = [], subtitleY = null, subtitleStyle = null } = {}) {
   const marginV = subtitleY != null ? Math.max(40, Math.round((1 - subtitleY) * height)) : Math.round(height * 0.18);
-  const ev = overlayEvents(overlays, { width, height });
+  const ev = overlayEvents(overlays, { width, height, font });
   return buildAssRaw(cues, { width, height, font, fontSize, marginV, extra: ev, subtitleStyle });
 }
 

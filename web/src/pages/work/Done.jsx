@@ -138,8 +138,9 @@ export default function Done({ p, reload }) {
     ['背景', p.sceneRef ? `换成你的背景图${p.sceneRef.name ? `「${p.sceneRef.name}」` : ''}` : p.sceneKeep ? '保持原视频的背景' : '换成和原视频相近的场景'],
     ['人物', p.person?.name ? `换成「${p.person.name}」` : '用原视频里的人'],
     looked.length ? ['衣服', looked.join('；')] : p.product?.productId ? ['产品', p.product.name || '你 @ 的产品'] : null,
+    p.looks?.trim ? ['长度', `原视频换了 ${p.looks.trim.from} 套，${p.looks.trim.capped ? '一条最多' : '按你选的衣服'}做了前 ${p.looks.trim.to} 套`] : null,
     ['文案', spoken ? `${spoken} 句，全部换成新说法` : '原片没有人说话，不用文案'],
-    ['字幕花字', p.textsErased && !spoken ? '原片上的字去掉了，没有加新的' : p.settings?.subtitles === false ? '花字换成新文案，这一版不加字幕' : '位置不变，文字是新文案'],
+    ['字幕花字', p.textsKept ? '照原视频放回去，一字不改' : p.textsErased && !spoken ? '原片上的字去掉了，没有加新的' : p.settings?.subtitles === false ? '花字换成新文案，这一版不加字幕' : '位置不变，文字是新文案'],
     ['音乐', bgmUsedLabel(r.bgmUsed)], // M10：按这一版实际用的音乐说
   ].filter(Boolean);
 

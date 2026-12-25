@@ -1,5 +1,5 @@
 // 变装视频（2026-12-17）：原视频换了几套衣服，客户给每一套选穿哪件。
-// 产品够时服务端已按 @ 的顺序自动对好（这里可以改）；不够时整条作品停下来等这里选好。
+// 服务端按 @ 的顺序自动对好（这里可以改）；衣服不够就只做前几套（L.trim），少到看不出换装才停下来等这里选。
 // 第一段开始做视频后锁住：再改某一套，只重做穿这一套的那几段（按视频重新扣积分，先问一下）。
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Shirt } from 'lucide-react';
@@ -70,7 +70,7 @@ export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen 
     <div className={`${open ? 'sec looks' : 'sec-c'} ${L.waiting ? 'looks-wait' : ''}`} onClick={open ? undefined : () => setOpen(true)}>
       <div className="row" style={{ gap: 10 }}>
         <Shirt size={15} style={{ color: 'var(--lav)' }} />
-        <b style={{ fontSize: 15 }}>这条视频换了 {L.items.length} 套衣服</b>
+        <b style={{ fontSize: 15 }}>{L.trim ? `原视频换了 ${L.trim.from} 套，只做前 ${L.trim.to} 套` : `这条视频换了 ${L.items.length} 套衣服`}</b>
         {status}
         <span className="more" onClick={(e) => { e.stopPropagation(); setOpen(!open); }}>{open ? '收起' : '展开'}{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
       </div>
@@ -80,6 +80,7 @@ export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen 
             : L.locked ? '换某一套：在这里改了再保存，只重做穿这一套的那几段。'
               : '每一套穿哪件，开始做视频前都能改。'}
         </div>
+        {L.trim && <div className="xs faint" style={{ marginBottom: 10 }}>{L.trim.capped ? `一条视频最多换 ${L.trim.to} 套` : '你选的衣服不够换完整条'}，所以只用原视频前 {L.trim.cutAt.toFixed(1)} 秒，后面的不做。{L.trim.capped ? '' : '想做更多套，多 @ 几件再做一条。'}</div>}
         <div className="looks-list">
           {L.items.map((x) => {
             const id = String(x.id);

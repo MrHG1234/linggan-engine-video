@@ -185,11 +185,11 @@ function Confirm({ p, reload }) {
         </div>}
         {outfitTip && <div className="confirm2-tip">
           <b>这条像是换装视频</b>
-          <span className="xs">原视频可能换了好几套衣服。可以在上面按出场顺序 @ 好几件产品；开始后会看清楚换了几套，不够会提醒你补。</span>
+          <span className="xs">原视频可能换了好几套衣服。可以在上面按出场顺序 @ 好几件产品，至少 2 件才看得出换装；选了几件就做前几套，后面的不做。</span>
         </div>}
         {p.scriptPlan && <ScriptPlanTip sp={p.scriptPlan} />}
         <div className="xs muted">{shownVt === 'product' ? '确认后开始：先看原视频，再把整条视频里的产品一次换好，不分段。'
-          : shownVt === 'outfit' ? '确认后开始：先看原视频、认清换了几套衣服，再按套换成你的产品。'
+          : shownVt === 'outfit' ? '确认后开始：先看原视频、认清换了几套衣服，再按套换成你的产品。衣服不够就只做前几套。'
             : '确认后开始：先看原视频，再写文案、配音，一段一段做出来。'}</div>
         <div className="confirm2-foot">
           <span className="xs faint">这一步不扣积分；开始做以后按实际用量扣</span>

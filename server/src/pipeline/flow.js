@@ -140,7 +140,7 @@ export function makeFlow(S) {
       if (ex) return queue.get(ex.id);
       return start(S.project(pid), 'styling', {}, { maxAttempts: 2 });
     },
-    /** 客户确认了造型：停在 wait_reason='styling' 的调度任务接着往下做（没在等就补排一个） */
+    /** 定妆照补齐了（或客户点了接着做）：停在 wait_reason='styling' 的调度任务接着往下做（没在等就补排一个） */
     stylingReady(pid) {
       const waiting = db.all("SELECT id FROM jobs WHERE project_id=? AND status='waiting' AND wait_reason='styling'", pid);
       for (const jb of waiting) queue.resume(jb.id);

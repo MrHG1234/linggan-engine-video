@@ -458,10 +458,10 @@ try {
       if (want.length === 1 && String(req.draftPrompt || '').includes(want[0] === '黑色吊带裙' ? '和田玉手镯' : '黑色吊带裙')) throw new Error(`第 ${s.index + 1} 段混进了另一套的产品`);
     }
     if (!(await proj(vid)).looks.locked) throw new Error('开始做视频后对位应锁住');
-    // 2026-12-25：卡点变装只擦掉原片的字，不自动写新的加上去
+    // 2026-12-25（D102）：卡点变装的标题照原片一字不改放回去，不自动写新的
     const vtc = JSON.parse(db.get('SELECT settings FROM projects WHERE id=?', vid).settings).textContract || [];
-    if (!vtc.length || vtc.some((t) => t.action !== 'delete')) throw new Error(`变装不该自动加字：${JSON.stringify(vtc).slice(0, 300)}`);
-    if (!(await proj(vid)).textsErased) throw new Error('变装：成片页应写明「原片上的字去掉了，没有加新的」');
+    if (!vtc.length || vtc.some((t) => t.action !== 'delete' && !(t.verbatim && t.text === t.original))) throw new Error(`变装的字应照原片一字不改：${JSON.stringify(vtc).slice(0, 300)}`);
+    if ((await proj(vid)).textsKept !== vtc.some((t) => t.verbatim)) throw new Error('变装：成片页应写明标题照原视频放回去');
     log(`变装：选好两件 → ${v.segments.length} 段各按自己那套换（${v.segments.map((s) => s.looks.map((x) => x.name).join('→')).join(' / ')}）✓；开始做后对位锁住 ✓`);
   }
 

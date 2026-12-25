@@ -119,8 +119,8 @@ export function analysisTimeline(S, p, { total, sentences, shots }) {
   return { custom: true, scriptId: cs.id, chars: lines.join('').length, lines: lines.length, s0, estSec: est, basis: 'estimate', ...plan };
 }
 
-/** 这条作品能用的原片长度：过短截了就是截点，否则原片全长 */
-export const baseLen = (sb) => Number(sb?.timeline?.cutAt) || Number(sb?.source?.durationSec) || 0;
+/** 这条作品能用的原片长度：截短了（口播稿短 / 变装衣服不够）就是截点，否则原片全长 */
+export const baseLen = (sb) => Number(sb?.timeline?.cutAt) || Number(sb?.outfitTrim?.cutAt) || Number(sb?.source?.durationSec) || 0;
 
 /** 成片总长：配音好了以后按真实时长算；没有就是原片能用的长度 */
 export function outLenOf(sb) {

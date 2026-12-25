@@ -489,7 +489,7 @@ export default function Making({ p, reload }) {
 
           {/* 等你给每套衣服选产品时，这张卡是唯一要你处理的事：放最前面（卡片本身是金色描边，不再另挂一条横幅） */}
           {p.looks?.waiting && <LooksBlock p={p} reload={reload} bridge={bridge} finalizing={finalizing} />}
-          {/* 卡点变装：等你确认造型时同样放最前面 */}
+          {/* 卡点变装：有定妆照没出来、等你处理时同样放最前面 */}
           {p.styling?.waiting && <StylingBlock p={p} reload={reload} finalizing={finalizing} />}
 
           {quiet ? (

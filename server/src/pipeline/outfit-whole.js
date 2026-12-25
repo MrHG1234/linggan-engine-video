@@ -1,7 +1,7 @@
 // 卡点变装：整条一次生成（2026-12-18 用户验收的做法，见 docs/DECISIONS.md D94）
 //   原片每 0.5 秒左右甩一下换一套，切段再拼会让转场塑料、动作一顿一顿；改成整条一次交给万相：
 //   ① 看完原视频、对好每套穿哪件 → ② 大模型写造型方案（近似背景 / 开头新动作 / 每套的发型妆容发饰鞋子）
-//   → ③ Seedream 每套出一张定妆照（影棚背景，只定样子）→ ④ 客户在制作页确认（可改提示词、单张重出）
+//   → ③ Seedream 每套出一张定妆照（影棚背景，只定样子）→ ④ 都出好直接往下做，不等客户确认（2026-12-25，D102）
 //   → ⑤ 万相整条一次生成（参考原片，只换开头动作、衣服妆造、背景材质颜色，其余逐帧照原片）→ ⑥ 合成时转 30 帧。
 import { join } from 'node:path';
 import { now } from '../db/index.js';
@@ -184,11 +184,8 @@ export function stylingHandler(S) {
           await Promise.all([0, 1, 2].map(async () => { while (q.length) await one(q.shift()); }));
         }
         st = save({ status: S.project(pid).styling.looks.every((x) => x.imageStatus === 'ready') ? 'ready' : 'partial' });
-        // 4. 等客户确认（确认后调度任务接着往下做）
-        if (!st.confirmedAt && !S.project(pid).settings.needStyling) {
-          S.patchSettings(pid, { needStyling: true });
-          S.notify(p.account_id, { projectId: pid, kind: 'action', title: '定妆照好了，确认后开始生成视频', body: '每套的发型妆容、背景和开头动作都可以改了再出；还没开始做视频，不会扣做视频的积分。' });
-        }
+        // 4. 都出好了：调度任务（make）自己往下做。之前因为有几张没出来停着的，这里叫它接着做
+        if (st.status === 'ready' && !st.confirmedAt && S.project(pid).settings.needStyling) S.flow.stylingReady(pid);
         return { status: st.status };
       } finally { S.rmTmp(dir); }
     },

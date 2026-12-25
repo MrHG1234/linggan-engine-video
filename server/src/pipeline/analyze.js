@@ -2,14 +2,14 @@
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { id as newId, now, j } from '../db/index.js';
-import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks } from '@lj/shared';
+import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
 import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
 import { NonRetryableError, CancelledError } from '../queue/index.js';
 import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround, calibrateTexts } from './texts.js';
 import { recordOverlays, parseOcr } from './text-plan.js';
 import { patchBenchmarkItem, stripAgentItem, ownKey } from './fetch-source.js';
 import { analysisTimeline, talkingHead } from './timeline.js';
-import { isBeatOutfit } from './outfit-whole.js';
+import { isBeatOutfit, MAX_LOOK_IMAGES } from './outfit-whole.js';
 import { planProductChunks } from './product-whole.js';
 import { detectVideoTypeCore, saveVideoTypeAuto, VIDEO_TYPE_LABELS } from './video-type.js';
 
@@ -618,7 +618,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 2026-12-22 提速：timeline 只依赖 ASR 句子和切镜时间，提前到这里算 —— 后面的「记原片文字位置」要用 useLen，
       // 而它和看图 / 拆解毫无关系，可以现在就起头，和后面所有步骤并行（见下面的 overlaysJob）。
       const timeline = analysisTimeline(S, S.project(p.id), { total: meta.duration, sentences, shots: manifest.shots });
-      const useLen = timeline?.mode === 'cut' ? timeline.cutAt : meta.duration;
+      let useLen = timeline?.mode === 'cut' ? timeline.cutAt : meta.duration; // 卡点变装衣服不够时，认完换装还会再截短（outfitTrim）
       if (timeline) ctx.log(`口播稿 ${timeline.chars} 字，约 ${timeline.estSec.toFixed(1)} 秒；原片 ${meta.duration.toFixed(1)} 秒 → ${timeline.mode === 'cut' ? `只用原片前 ${timeline.cutAt.toFixed(1)} 秒` : timeline.mode === 'extend' ? `片尾续拍约 ${timeline.extendSec.toFixed(1)} 秒` : '原片全长'}`);
 
       // 2.5 原片背景音乐（2026-12-08 拍板 P3）：分离出来、检查过关才用；否则成片用节奏相近的可商用音乐。
@@ -713,6 +713,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
           if (!vt) continue;
           if (!b) { vt.boxUnsure = true; continue; }
           vt.box = b.box;
+          if (b.lines) vt.lines = b.lines;
           if (b.span) { vt.span = b.span; vt.spanByOcr = true; }
         }
       });
@@ -776,9 +777,18 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 换装点对齐到原片真实的转场帧（不花钱，ffmpeg 量帧差）：整条生成时模型照提示词里的时间换装，时间要准到帧
       let looks = await ctx.step('looks_snap', async () => snapLooks(S, ctx, looksRes, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
       // 卡点变装（换得多、每套很短）：整条一次交给视频模型生成，不切段（2026-12-18 D94）
-      const outfitWhole = !timeline0(S, p) && isBeatOutfit(looks, meta.duration, { enabled: S.cfg.video?.outfitWhole !== false });
+      // 衣服不够：只做前面够的那几套，后面的原片不用（2026-12-25 用户定，D102）。件数记进检查点，中途重试时截点不变
+      const { have } = await ctx.step('looks_have', async () => ({ have: S.mentionedProducts(S.project(p.id)).length }));
+      const allLooks = looks;
+      let outfitTrim = timeline0(S, p) ? null : trimLooks(allLooks, have);
+      const outfitWhole = !timeline0(S, p) && isBeatOutfit(allLooks, outfitTrim?.cutAt ?? meta.duration, { enabled: S.cfg.video?.outfitWhole !== false });
+      if (outfitWhole) outfitTrim = trimLooks(allLooks, have, { maxItems: MAX_LOOK_IMAGES }); // 整条生成一次最多收 10 张定妆照
+      if (outfitTrim) {
+        looks = outfitTrim.looks; useLen = outfitTrim.cutAt;
+        ctx.log(`原片换了 ${outfitTrim.from} 套，你选了 ${have} 件（一条最多 ${MAX_LOOK_IMAGES} 套）：只做前 ${outfitTrim.to} 套，用原片前 ${useLen.toFixed(2)} 秒，后面的不做`);
+      }
       if (!outfitWhole && timeline0(S, p) && looks?.detected) { ctx.log('用你自己的口播稿：按口播做，不按换装分段'); looks = { ...looks, detected: false }; }
-      if (outfitWhole) ctx.log(`卡点变装：${looks.items.length} 套、每套很短，整条一次生成（先出造型方案和定妆照给你确认）`);
+      if (outfitWhole) ctx.log(`卡点变装：${looks.items.length} 套、每套很短，整条一次生成（先出造型方案和定妆照，出好直接接着做）`);
       if (looks.detected) ctx.log(`这是${looks.kind}视频：原片换了 ${looks.items.length} 套衣服（${looks.items.map((x) => `第${x.id}套 ${x.desc}${x.role === '变装前' ? '·变装前' : ''}`).join('；')}），换装点 ${looks.changes.map((c) => `${c.at.toFixed(1)}s${c.approx ? '(约)' : ''}`).join('、')}`);
       else if (!looks.skipped) ctx.log(`穿搭：${looks.reason}`);
 
@@ -850,7 +860,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
             gate.check(); // 2026-12-22（取消）：已取消 / 主链路终态失败时不再起新的切段
             ctx.progress(0.9 + 0.08 * (i / plan.length), `按内容切第 ${i + 1}/${plan.length} 段`);
             // 短于生成下限的段（卡点变装每套约 0.5 秒）：以这一段为中心从原片多取一截当参考，生成后只留这一段自己的时间
-            const win = refWindow(s, useLen, S.cfg.video?.minGenSec ?? 2);
+            const win = refWindow(s, outfitTrim ? meta.duration : useLen, S.cfg.video?.minGenSec ?? 2);
             if (win) { s.refStart = win.start; s.refEnd = win.end; }
             // 2026-12-22（A7 更细断点）：原来全部段挤在 semantic 一个检查点里，中途取消 / 出错重试要重切所有段（重编码 + 重传）；
             // 现在每段一个检查点（key 带段序号、边界、参考窗，分段边界若变了不会误用旧片段），切好的直接复用，幂等、不重复花费。
@@ -921,12 +931,13 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       const storyboard = {
         source: { itemId: item.id, durationSec: meta.duration, width: meta.width, height: meta.height, fps: meta.fps, hasAudio: meta.hasAudio, storageKey: manifest.sourceKey, coverKey: manifest.coverKey, bgmKey, bgmFallback: bgm.fallback || '', bgmCheckKey: bgm.checkKey || null },
         // 截短的作品：截点之后原片的字不要
-        texts: collectTexts(shots).filter((t) => !timeline || timeline.mode !== 'cut' || t.start < timeline.cutAt),
-        transcript: { provider: S.providers.asr.name, sentences },
+        texts: collectTexts(shots).filter((t) => t.start < useLen).map((t) => ({ ...t, end: Math.min(t.end, useLen) })),
+        transcript: { provider: S.providers.asr.name, sentences: outfitTrim ? sentences.filter((x) => x.end <= useLen + 0.05) : sentences },
         // 有没有人说话：写文案 / 配音 / 字幕都以它为准（hasAudio 只代表有音轨，不能拿来判断口播）
         narration: { present: speech.present, reason: speech.reason, by: speech.by, coverage: speech.coverage ?? null, sentences: speech.sentences ?? sentences.length, charsPerSec: speech.charsPerSec ?? null },
         shots, analysis, segments, looks,
         ...(outfitWhole ? { outfitWhole: true } : {}),
+        ...(outfitTrim ? { outfitTrim: { from: outfitTrim.from, to: outfitTrim.to, cutAt: useLen, ...(have > looks.items.filter((x) => x.role !== '变装前').length ? { capped: true } : {}) } } : {}),
         ...(productWhole ? { productWhole: true } : {}),
         ...(timeline ? { timeline } : {}),
         ...(overlays ? { overlays } : {}),

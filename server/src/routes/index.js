@@ -910,7 +910,7 @@ async function looksView(S, p, u) {
     };
   }));
   return {
-    kind: looks.kind, need: looks.items.filter((x) => x.role !== '变装前').length, have: S.mentionedProducts(p).length,
+    kind: looks.kind, trim: p.storyboard.outfitTrim || null, need: looks.items.filter((x) => x.role !== '变装前').length, have: S.mentionedProducts(p).length,
     waiting: !!p.settings.needLooks, confirmed: !!p.look_map?.confirmedAt, locked: !!p.look_map?.lockedAt, source: p.look_map?.source || null,
     sameAll: (() => { const ps = Object.values(map).filter((x) => x.kind === 'product').map((x) => x.productId); return ps.length > 1 && new Set(ps).size === 1; })(),
     items,
@@ -1011,7 +1011,7 @@ export async function projectView(S, pid) {
   const person = p.person?.portraitId ? await portraitView(S, p.person.portraitId) : null;
   const fp = p.settings.findProgress;
   return {
-    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, videoType: p.settings?.videoType || '', videoTypeBy: p.settings?.videoTypeBy || null, textsErased: !!p.settings?.textContract?.length && p.settings.textContract.every((t) => t.action === 'delete'), videoTypeDetecting: !!(p.state === 'ready' && p.selected_benchmark_id && S.flow.activeBenchmark?.(pid, ['detect_video_type'], p.selected_benchmark_id)), briefRaw: p.briefRaw || '', mentions: p.mentions,
+    state: p.state, status: workStatus(S, p), failed: failedOf(S, p), paused: !!p.settings.paused, needCredits: !!p.settings.needCredits, videoType: p.settings?.videoType || '', videoTypeBy: p.settings?.videoTypeBy || null, textsErased: !!p.settings?.textContract?.length && p.settings.textContract.every((t) => t.action === 'delete'), textsKept: !!p.settings?.textContract?.some((t) => t.verbatim), videoTypeDetecting: !!(p.state === 'ready' && p.selected_benchmark_id && S.flow.activeBenchmark?.(pid, ['detect_video_type'], p.selected_benchmark_id)), briefRaw: p.briefRaw || '', mentions: p.mentions,
     readyCount: segments.filter((x) => x.status === 'preview_ready').length, expiresAt: p.expires_at, startedAt: p.started_at,
     id: p.id, name: p.name, industry: p.industry, goal: p.goal, goalInfo: { short: goalOf(p.goal).short, cta: goalOf(p.goal).cta }, brief: p.brief, platform: p.platform, stage: p.stage, autoMode: !!p.auto_mode,
     findProgress: fp ? { status: fp.status, text: scrub(fp.text), picked: fp.picked || 0, target: fp.target || 5, seen: fp.seen || 0, jobId: fp.jobId, updatedAt: fp.updatedAt, autoContinue: fp.autoContinue, risk: fp.risk ? { ...fp.risk, reason: scrub(fp.risk.reason) } : null } : null, findFeedback: scrub(p.find_feedback), settings: { bgm: p.settings.bgm, subtitles: p.settings.subtitles, voiceId: p.settings.voiceId, voiceSpeed: p.settings.voiceSpeed, extraAll: p.settings.extraAll },

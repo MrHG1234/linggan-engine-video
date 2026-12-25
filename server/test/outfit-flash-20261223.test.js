@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pickLookFrames, normalizeLooks } from '@lj/shared';
-import { matchTextBox, collectTexts, calibrateTexts, eraseOnlyTexts, eraseAllContract, textsInSegment, styledOverlays } from '../src/pipeline/texts.js';
+import { matchTextBox, collectTexts, calibrateTexts } from '../src/pipeline/texts.js';
 import { sceneChangeLost } from '../src/pipeline/render.js';
 import { shouldAutoFinalize } from '../src/pipeline/make.js';
 import { isBeatOutfit, dropImageRefs, lookImagePlan, wholeOutfitPrompt } from '../src/pipeline/outfit-whole.js';
@@ -76,18 +76,4 @@ test('FLASH-8：造型方案里指代附图的话去掉', () => {
   assert.equal(dropImageRefs('回到全身位置（与第二张图人物大小位置一致），面向镜头'), '回到全身位置，面向镜头');
   assert.equal(dropImageRefs('白色厚底鞋（呼应原视频图2）'), '白色厚底鞋');
   assert.equal(dropImageRefs('齐肩短发（内扣）'), '齐肩短发（内扣）');
-});
-
-test('FLASH-9：卡点变装只擦掉原片标题，不自动加新字；其他类型和自己的口播稿照旧', () => {
-  assert.equal(eraseOnlyTexts({ storyboard: { outfitWhole: true }, settings: {} }), true);
-  assert.equal(eraseOnlyTexts({ storyboard: {}, settings: { videoType: 'outfit' } }), true, '没走整条生成的变装也一样');
-  assert.equal(eraseOnlyTexts({ storyboard: { productWhole: true }, settings: { videoType: 'product' } }), false);
-  assert.equal(eraseOnlyTexts({ storyboard: { timeline: { custom: true } }, settings: { videoType: 'outfit' } }), false);
-  assert.equal(eraseOnlyTexts(null), false);
-  const texts = [{ id: 't0_0', shotIndex: 0, text: '答应我！这个春天就这么穿', box: { x: 0.23, y: 0.5, w: 0.54, h: 0.09 }, style: '标题', start: 0, end: 3.97 }];
-  const c = eraseAllContract(texts);
-  assert.deepEqual(c.map((x) => [x.action, x.text, x.original]), [['delete', '', '答应我！这个春天就这么穿']]);
-  assert.deepEqual(styledOverlays(c, null), [], '合成时没有字可加');
-  assert.equal(textsInSegment(texts, { start: 0, end: 10, duration: 10 }).length, 1, '去字用的是原片的框，照样擦');
-  assert.deepEqual(eraseAllContract([]), []);
 });

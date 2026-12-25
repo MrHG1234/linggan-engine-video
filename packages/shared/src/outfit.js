@@ -205,6 +205,25 @@ export function snapLooksToCuts(looks, cuts = [], { maxOff = 0.35 } = {}) {
   return { looks: { ...looks, items, changes, runs, cutsSnapped: moved.size }, snapped: moved.size };
 }
 
+/**
+ * 衣服不够时只做前面够的那几套（2026-12-25 用户定，D102）：在「放不下的那一套」第一次出现的地方截断，后面的原片不用。
+ * have = 客户 @ 了几件；变装前那套穿普通衣服、不占件数；maxItems = 最多做几套（整条生成一次最多收 10 张定妆照）。
+ * 返回 { looks, cutAt, from, to }；够用、或截完剩不到 2 套（看不出换装）返回 null。
+ */
+export function trimLooks(looks, have, { maxItems = Infinity } = {}) {
+  if (!looks?.detected || !(have > 0)) return null;
+  let n = 0;
+  const stop = looks.items.findIndex((x, i) => { if (x.role !== '变装前') n++; return n > have || i >= maxItems; });
+  if (stop < 2) return null; // -1 = 都放得下；0 / 1 = 截完只剩一套
+  const cutAt = looks.items[stop].ranges[0][0];
+  const clip = (rs) => rs.filter(([a]) => a < cutAt - 1e-3).map(([a, b]) => [a, Math.min(b, cutAt)]);
+  const items = looks.items.slice(0, stop).map((x) => { const ranges = clip(x.ranges); return { ...x, ranges, seconds: r3(ranges.reduce((s, [a, b]) => s + (b - a), 0)) }; });
+  return {
+    looks: { ...looks, items, changes: (looks.changes || []).filter((c) => c.at < cutAt - 1e-3), runs: (looks.runs || []).filter((r) => r.start < cutAt - 1e-3).map((r) => ({ ...r, end: Math.min(r.end, cutAt) })) },
+    cutAt, from: looks.items.length, to: stop,
+  };
+}
+
 /** 一段时间范围里每套各占哪一截（给 segments.look_spans）；不是变装视频返回 null */
 export function lookSpansOf(looks, start, end) {
   if (!looks?.detected || !Array.isArray(looks.runs)) return null;

@@ -30,7 +30,7 @@ export function collectTexts(shots) {
       const start = measured ? measured[0] : Math.min(...used.map((f) => span[f][0]));
       const end = measured ? measured[1] : Math.max(...used.map((f) => span[f][1]));
       const box = t.box && [t.box.x, t.box.y, t.box.w, t.box.h].every((v) => Number.isFinite(Number(v))) ? { x: clamp(t.box.x), y: clamp(t.box.y), w: clamp(t.box.w), h: clamp(t.box.h) } : { x: 0.1, y: 0.06, w: 0.8, h: 0.06 };
-      out.push({ id: `t${sh.index}_${k}`, shotIndex: sh.index, text: String(t.text).slice(0, 60), box, style: t.style || '其他', start: r2(start), end: r2(Math.max(end, start + 0.6)), ...(t.boxUnsure ? { boxUnsure: true } : {}) });
+      out.push({ id: `t${sh.index}_${k}`, shotIndex: sh.index, text: String(t.text).slice(0, 60), box, style: t.style || '其他', start: r2(start), end: r2(Math.max(end, start + 0.6)), ...(t.boxUnsure ? { boxUnsure: true } : {}), ...(Array.isArray(t.lines) && t.lines.length > 1 ? { lines: t.lines } : {}) });
     }
   }
   return out;
@@ -80,6 +80,27 @@ export function matchTextBox(text, lines = [], pad = 0.006) {
   return { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) };
 }
 
+/** 原片这句字是怎么断行的（按 OCR 读到的行）：返回 ['答应我！','这个春天就这么穿']；只有一行、或和原文对不齐返回 null */
+export function textRows(text, lines = []) {
+  const want = plainText(text);
+  const hit = (lines || []).filter((l) => plainText(l.text) && want.includes(plainText(l.text))).sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  const rows = [];
+  for (const l of hit) {
+    const last = rows[rows.length - 1]; const mid = (l.box[1] + l.box[3]) / 2;
+    if (last && mid < last.y1) { last.parts.push(l); last.y1 = Math.max(last.y1, l.box[3]); } else rows.push({ y1: l.box[3], parts: [l] });
+  }
+  const got = rows.map((r) => r.parts.sort((a, b) => a.box[0] - b.box[0]).map((l) => plainText(l.text)).join(''));
+  if (got.length < 2 || got.join('') !== want) return null;
+  // 按每行的字数切原文，标点跟着前一个字走
+  const out = ['']; let k = 0, used = 0;
+  for (const ch of String(text)) {
+    const n = [...plainText(ch)].length;
+    if (n && used >= [...got[k]].length && k < got.length - 1) { k++; used = 0; out.push(''); }
+    used += n; out[k] += ch;
+  }
+  return out.map((x) => x.trim());
+}
+
 /**
  * 每处文字的准确框和出现时间。readAt(秒) → OCR 字行 | null（没读成）；mapN(列表, fn) 限并发执行。
  * 从认出文字那一帧往两边找：连续 2 次读不到才算没了，边界再对半细找 3 次。
@@ -93,7 +114,8 @@ export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise
     const lines = await readAt(t.refT);
     if (lines === null) continue;
     const box = matchTextBox(t.text, lines);
-    out[t.id] = box ? { box } : null;
+    const rows = box ? textRows(t.text, lines) : null;
+    out[t.id] = box ? { box, ...(rows ? { lines: rows } : {}) } : null;
     if (box && t.shotEnd - t.shotStart > 1) todo.push(t);
   }
   const gridOf = (t) => {
@@ -121,7 +143,7 @@ export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise
     const start = await walk(grid.filter((x) => x < t.refT).reverse(), t.shotStart);
     const x0 = Math.min(...boxes.map((b) => b.x)), y0 = Math.min(...boxes.map((b) => b.y));
     const x1 = Math.max(...boxes.map((b) => b.x + b.w)), y1 = Math.max(...boxes.map((b) => b.y + b.h));
-    out[t.id] = { box: { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) }, span: [r2(start), r2(end)] };
+    out[t.id] = { ...out[t.id], box: { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) }, span: [r2(start), r2(end)] };
   });
   return out;
 }
@@ -175,12 +197,21 @@ export function normalizeContract(texts, data, extraTaboo = []) {
 }
 
 /**
- * 卡点变装：原片的标题 / 花字只擦掉、不换成新的（2026-12-25 用户反馈「莫名其妙多了一个字幕」）。
+ * 卡点变装：原片的标题 / 花字照原样放回去，一字不改（2026-12-25，D102）。
+ * 走过的弯路：D101 之前让 AI 改写成一句新的 → 客户觉得「莫名其妙多了一个字幕」；D101 改成只擦不加 → 「对标视频的字幕不见了」。
  * 用自己口播稿的作品不算，照口播的规则走。
  */
-export const eraseOnlyTexts = (p) => !p?.storyboard?.timeline?.custom && !!(p?.storyboard?.outfitWhole || p?.settings?.videoType === 'outfit');
-/** 每处文字都记成「删除」：去字照旧按原片的框擦，合成时不再加字 */
-export const eraseAllContract = (texts) => normalizeContract(texts, { items: (texts || []).map((t) => ({ id: t.id, action: 'delete' })) });
+export const keepsOriginalTexts = (p) => !p?.storyboard?.timeline?.custom && !!(p?.storyboard?.outfitWhole || p?.settings?.videoType === 'outfit');
+/**
+ * 照原样放回去的：标题、花字，以及没人说话时画面上的字幕。标签 / 价格 / 水印说的是原片的商品和作者，不放。
+ * 框没校准到的（boxUnsure）没从参考视频里擦掉，再加一遍会叠成两行，也不放。
+ * changes：换装时间点。文字结束时间量出来有零点几秒误差，贴到最近的换装点上，不让标题在下一套上多留一帧。
+ */
+export function originalContract(texts, { speaking = false, changes = [] } = {}) {
+  const keep = (t) => !t.boxUnsure && (['标题', '花字'].includes(t.style) || (t.style === '字幕' && !speaking));
+  return normalizeContract(texts || [], { items: (texts || []).map((t) => ({ id: t.id, action: keep(t) ? 'keep' : 'delete' })).map((x, i) => ({ ...x, text: texts[i].text })) })
+    .map((t) => { if (t.action === 'delete') return t; const at = changes.find((c) => Math.abs(c.at - t.end) < 0.15 && c.at > t.start)?.at; return { ...t, verbatim: true, end: at ?? t.end }; });
+}
 
 /** 文字检查（不对客户展示）：违禁词、残留原文、出画 */
 export function checkContract(items) {
@@ -284,7 +315,13 @@ const GAP = 0.01;
  */
 export function styledOverlays(contract, anchor) {
   const a = normalizeStyleAnchor(anchor);
-  const items = (contract || []).filter((t) => t.action !== 'delete' && t.style !== '字幕' && t.text);
+  const live = (contract || []).filter((t) => t.action !== 'delete' && t.text);
+  // 照原片放回去的字：位置、断行、出现时间都用原片的，只有颜色描边取全片风格锚
+  const exact = live.filter((t) => t.verbatim).map((t) => {
+    const st = a.textStyle[t.style === '标题' ? 'title' : t.style === '字幕' ? 'subtitle' : 'emphasis'];
+    return { text: (t.lines || [t.text]).join('\n'), start: r2(t.start), end: r2(t.end), box: t.box, exact: true, color: st.color, stroke: st.stroke, bg: st.bg || '', bold: st.bold !== false };
+  });
+  const items = live.filter((t) => !t.verbatim && t.style !== '字幕');
   const ordered = items.map((t, i) => ({ t, i })).sort((x, y) => x.t.start - y.t.start || x.t.end - y.t.end || x.i - y.i).map((x) => x.t);
   const placed = [];
   const res = [];
@@ -322,7 +359,7 @@ export function styledOverlays(contract, anchor) {
     if (st.anim) out.anim = st.anim;
     res.push(out);
   }
-  return res;
+  return [...exact, ...res];
 }
 
 /** 成片字幕的位置和样式：位置取风格锚（没有就用原字幕框底边），颜色描边取风格锚的字幕一套 */

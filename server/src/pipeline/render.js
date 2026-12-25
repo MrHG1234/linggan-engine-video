@@ -14,8 +14,8 @@ import { NonRetryableError, YieldSignal, WaitSignal } from '../queue/index.js';
 import { productRefs, personRefs, sceneRef, sceneAsset, lookPlanOf, segmentProducts, segmentProductName, lookedProductNames } from './assets.js';
 import { maskVideo, lastFrame, extractFrame, probe, toDataUrl, buildAudioTrack, sliceAudio, muxPreview, limitFps, cutSegment } from '@lj/media';
 import { fetchBuffer } from '../providers/http.js';
-import { latestScript } from './script.js';
-import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment, eraseOnlyTexts, eraseAllContract } from './texts.js';
+import { latestScript, narrationOf } from './script.js';
+import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment, keepsOriginalTexts, originalContract } from './texts.js';
 import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash } from './timeline.js';
 import { wholeOutfitRequest } from './outfit-whole.js';
 import { productSlot, wholeProductPrompt } from './product-whole.js';
@@ -778,7 +778,7 @@ function renderWholeOutfit(S, ctx, p, seg, dir, opts) {
     ...opts, label: '整条视频（卡点变装）', summary: '卡点变装整条一次生成（看整条效果，不满意点「重做这段」）',
     build: async () => {
       const req = await wholeOutfitRequest(S, p, seg);
-      // 参考视频先擦掉原片标题（合成时系统会加新标题，不擦就两行字叠在一起）
+      // 参考视频先擦掉原片标题（合成时系统会照原样加回去，不擦就两行字叠在一起）
       const videoKey = await ensureCleanClip(S, p, seg, dir);
       return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照`, videoKey, record: { refKey: videoKey } };
     },
@@ -1342,10 +1342,10 @@ export function renderHandler(S) {
           for (const s of all) setSeg(S, s.id, { text_contract: textsInSegment(items, s) });
           return items.length;
         }
-        // 2026-12-25：卡点变装只擦掉原片的标题 / 花字，不自动写新的加上去（客户没要求过，会觉得莫名其妙）
-        if (eraseOnlyTexts(p)) {
-          const items = eraseAllContract(texts);
-          ctx.log(`卡点变装：原片的 ${items.length} 处文字擦掉，不加新的`);
+        // 2026-12-25（D102）：卡点变装的标题 / 花字照原片放回去，一字不改，不让 AI 换说法
+        if (keepsOriginalTexts(p)) {
+          const items = originalContract(texts, { speaking: narrationOf(p.storyboard).present, changes: p.storyboard.looks?.changes || [] });
+          ctx.log(`卡点变装：原片的 ${items.length} 处文字，${items.filter((x) => x.action === 'keep').length} 处照原样放回去，其余去掉`);
           S.patchSettings(p.id, { textContract: items });
           for (const s of all) setSeg(S, s.id, { text_contract: textsInSegment(items, s) });
           return items.length;
