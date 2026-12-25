@@ -43,7 +43,7 @@ const r2 = (x) => Math.round(Number(x) * 100) / 100;
 /**
  * 变装视频：这一段里每个时间段穿哪件（时间相对这一段开头，秒）。
  * 返回 null = 不是变装视频（或老数据），整段按主产品做；
- * 否则 [{ look, start, end, product }]：product 是产品快照，null 表示这一套保持普通衣服（不展示客户产品）。
+ * 否则 [{ look, start, end, product, before }]：product 是产品快照，null 表示这一套不展示客户产品；before = 变装前，穿的就是原片那套（D104）。
  * 对位表里没写这一套、或绑定的产品已经删了 → 退回主产品（不悄悄变成普通衣服）。
  */
 /** 口播作品（用自己的口播稿、人物照原片开口说）不按换装处理（2026-12-20：珠宝口播被误判成变装，检查按「18 秒切回日常装」判了不合格） */
@@ -57,12 +57,13 @@ export function lookPlanOf(S, p, seg) {
   if (!Array.isArray(spans) || !spans.length || !items) return null;
   const base = Number(seg.start) || 0;
   const main = p.product?.productId || p.product?.assetIds?.length ? p.product : null;
+  const first = new Set((p.storyboard?.looks?.items || []).filter((x) => x.role === '变装前').map((x) => x.id));
   return spans.map((x) => {
     const b = items[x.look];
     let product = main;
     if (b?.kind === 'plain') product = null;
     else if (b?.kind === 'product') product = S.productSnapshot(p.account_id, b.productId) || main;
-    return { look: x.look, start: r2(Math.max(0, x.start - base)), end: r2(Math.max(0, x.end - base)), product };
+    return { look: x.look, start: r2(Math.max(0, x.start - base)), end: r2(Math.max(0, x.end - base)), product, ...(!product && first.has(x.look) ? { before: true } : {}) };
   });
 }
 

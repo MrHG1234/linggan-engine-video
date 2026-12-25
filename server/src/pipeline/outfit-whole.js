@@ -33,20 +33,21 @@ export const dropImageRefs = (s) => String(s || '').replace(/[（(][^（()）]*(
 /** 每套的造型文字（客户能改）：发型 / 妆容 / 发饰首饰 / 鞋子 */
 export const styleTextOf = (x) => [`发型：${x.hair || ''}`, `妆容：${x.makeup || ''}`, `发饰和首饰：${x.accessories || ''}`, `鞋子：${x.shoes || ''}`].join('\n');
 
-/** 定妆照提示词（与 12-18 试做 v3 一致：两张头肩照定长相、衣服图只取衣服、纯浅灰影棚背景） */
-export function lookbookPrompt({ outfit, garment = true, styleText }) {
+/** 定妆照提示词（与 12-18 试做 v3 一致：两张头肩照定长相、衣服图只取衣服、纯浅灰影棚背景）；shots = 变装前那套用几张原片截图当衣服图（图3 起，D104） */
+export function lookbookPrompt({ outfit, garment = true, shots = 0, styleText }) {
   const who = '图1、图2是同一位模特本人：照片里的人必须一眼认出是她——脸型、五官比例、眼型、鼻型、唇形、发际线都和图1、图2一致，女性身材；发型和妆容按下面的造型变化，长相不变。';
-  const refs = garment ? `${who}图3是一套衣服，只取衣服本身，款式、颜色、材质、图案和细节与图3完全一致，图3里的人不采用。` : who;
-  const wear = garment ? `她穿着图3的${outfit}` : `她穿着${outfit}`;
+  const pics = Array.from({ length: shots }, (_, i) => `图${i + 3}`).join('、');
+  const refs = shots ? `${who}${pics}是同一套穿搭的视频截图，只取人身上的衣服：上装、下装、外套和层次的款式、颜色、材质、图案和细节都与${pics}完全一致；${pics}里的人、背景和叠在画面上的文字都不采用，衣服被文字、手或头发挡住的地方按同一件衣服自然补全。` : garment ? `${who}图3是一套衣服，只取衣服本身，款式、颜色、材质、图案和细节与图3完全一致，图3里的人不采用。` : who;
+  const wear = shots ? `她穿着${pics}里的这套衣服（${outfit}）` : garment ? `她穿着图3的${outfit}` : `她穿着${outfit}`;
   return `${refs}\n生成一张竖版 9:16 写实全身定妆照：纯浅灰色影棚背景、柔和均匀的影棚光，这位女性全身入镜、面向镜头自然站立，表情冷酷、下巴微收、眼神直视镜头、嘴角平直。${wear}。\n造型：${String(styleText || '').replace(/\n/g, '；')}\n人物比例自然，真实摄影质感，清晰锐利。`;
 }
 
 const f2 = (x) => Number(x).toFixed(2);
 /**
  * 整条一次生成的视频提示词（与 12-18 验收的试做 v4 同一结构；背景按客户要求改成「近似原片、只改材质颜色」）。
- * looks：按出场顺序的定妆照（@图片1 起），apps：每一次出场 { idx: 第几张定妆照, start, end }。
+ * looks：按出场顺序的定妆照（@图片1 起），apps：每一次出场 { idx: 第几张定妆照, start, end }；before = 开头那套是变装前，穿的就是原片那套（D104）。
  */
-export function wholeOutfitPrompt({ scene, opening, apps, names, total }) {
+export function wholeOutfitPrompt({ scene, opening, apps, names, total, before = false }) {
   const first = apps[0];
   const rest = apps.slice(1);
   const lines = [
@@ -55,7 +56,7 @@ export function wholeOutfitPrompt({ scene, opening, apps, names, total }) {
     `人物是@图片1~@图片${names.length}里的同一位女性，长相始终不变；表情和神态照@视频1：表情冷酷、下巴微收、眼神直视镜头、嘴角平直。@图片1~@图片${names.length}只用来定每一套的衣服、发型、妆容、发饰和鞋子，图里的站姿、角度、人物大小和背景都不采用（人物在画面里的位置和大小始终以@视频1为准）。`,
     // 12-19 线上 prj_00c29e0e：开头动作写「停在走廊口正中」，模型理解成离镜头很近，之后人一直原地踏步、大小不变；
     // 原片第一次转场时人在走廊深处，之后一路走到镜头前——结束位置直接对到@视频1那一帧，不靠文字描述
-    `${f2(first.start)}~${f2(first.end)}秒：人物是@图片${first.idx + 1}的样子；机位、景别与@视频1一样，只把人物的动作换成：${String(opening || '').trim().replace(/[。；;，,\s]+$/, '')}。动作结束时（${f2(first.end)}秒）人物在画面中的位置、大小、和镜头的距离都和@视频1第${f2(first.end)}秒那一帧完全一样，从那里接上第一次转场。`,
+    `${f2(first.start)}~${f2(first.end)}秒：人物是@图片${first.idx + 1}的样子${before ? '，这时还没换装，穿的就是@视频1这段时间里的那套衣服（款式、颜色和搭配都和@视频1一样），到第一次转场才换成下一套' : ''}；机位、景别与@视频1一样，只把人物的动作换成：${String(opening || '').trim().replace(/[。；;，,\s]+$/, '')}。动作结束时（${f2(first.end)}秒）人物在画面中的位置、大小、和镜头的距离都和@视频1第${f2(first.end)}秒那一帧完全一样，从那里接上第一次转场。`,
   ];
   if (rest.length) {
     // 转场特效不替模型描述（12-19 用户：要参考@视频1的特效去做、一次到位），只要求每一次都照@视频1同一时刻的那次转场；
@@ -113,6 +114,14 @@ async function garmentCrop(S, ctx, srcFile, out) {
   } catch (e) { ctx.warn(`衣服图里的人脸没处理，用原图：${e.message}`); return srcFile; }
 }
 
+/** 变装前那套的衣服图：从原片这一套出现的时间里截两张（开头离镜头近、后面全身），同样裁掉人脸；很短的只截中间一张 */
+async function beforeShots(S, ctx, sb, look, dir) {
+  const [a, b] = look.ranges[0]; const len = b - a;
+  const src = await S.localCopy(sb.source.storageKey, subDir(dir, `before_${look.id}`));
+  const ts = len > 1.5 ? [a + Math.min(0.3, len * 0.1), b - Math.min(0.6, len * 0.25)] : [a + len / 2];
+  return Promise.all(ts.map(async (t, i) => garmentCrop(S, ctx, await extractFrame(src, t, join(dir, `before_${look.id}_${i}.jpg`), { width: 1080 }), join(dir, `before_${look.id}_${i}_c.jpg`))));
+}
+
 /** 造型任务：第一次做方案 + 全部定妆照；payload.only = [lookId] 时只重出那几张 */
 export function stylingHandler(S) {
   return {
@@ -141,10 +150,17 @@ export function stylingHandler(S) {
           }
           return garments.get(productId);
         };
+        const befores = new Map(); // 变装前那套穿原片的衣服（D104）
+        const beforeOf = (lookId) => {
+          const id = Number(lookId);
+          if (!befores.has(id)) { const job = beforeShots(S, ctx, sb, sb.looks.items.find((x) => Number(x.id) === id), dir); job.catch(() => befores.delete(id)); befores.set(id, job); }
+          return befores.get(id);
+        };
         const wearing = p.styling?.looks?.length
           ? p.styling.looks.filter((x) => x.imageStatus === 'pending' && x.kind === 'product').map((x) => x.productId)
           : sb.looks.items.map((x) => map[x.id]).filter((b) => b?.kind === 'product').map((b) => b.productId);
-        const warm = mapLimit([...new Set(wearing)], 4, async (id) => { try { await garmentOf(id); } catch (_) {} });
+        const keepId = (p.styling?.looks?.length ? p.styling.looks.filter((x) => x.imageStatus === 'pending' && x.kind !== 'product').map((x) => ({ id: x.lookId, role: x.role })) : sb.looks.items.filter((x) => map[x.id]?.kind !== 'product')).find((x) => x.role === '变装前')?.id;
+        const warm = mapLimit([...(keepId != null ? [() => beforeOf(keepId)] : []), ...[...new Set(wearing)].map((id) => () => garmentOf(id))], 4, async (f) => { try { await f(); } catch (_) {} });
         // 1. 方案（只做一次；客户改过的文字不覆盖）
         let st = p.styling;
         if (!st?.looks?.length) {
@@ -160,7 +176,7 @@ export function stylingHandler(S) {
             const b = map[x.id];
             const snap = b?.kind === 'product' ? S.productSnapshot(p.account_id, b.productId) : null;
             const r = (x.ranges || [])[0] || [0, 0];
-            return { lookId: x.id, role: x.role, time: `${f2(r[0])}~${f2(r[1])}`, original: x.desc, outfit: snap ? `${snap.name}${snap.sellingPoints ? `：${snap.sellingPoints}` : ''}` : `${x.desc}（${x.role === '变装前' ? '变装前的日常装，照原视频' : '普通衣服'}）` };
+            return { lookId: x.id, role: x.role, time: `${f2(r[0])}~${f2(r[1])}`, original: x.desc, keep: !snap && x.role === '变装前', outfit: snap ? `${snap.name}${snap.sellingPoints ? `：${snap.sellingPoints}` : ''}` : x.role === '变装前' ? x.desc : `${x.desc}（普通衣服）` };
           });
           const plan = await S.llm(ctx, 'outfitStyling', { title: sb.source?.title || p.name, looks: looksIn, firstChange, personText: '' }, { vision: true, images: frames, label: '造型方案' });
           const looks = sb.looks.items.map((x) => {
@@ -182,13 +198,16 @@ export function stylingHandler(S) {
           try {
             S.precheck(S.project(pid), 0.25, '定妆照');
             const files = [...refs];
-            let garment = false;
+            let garment = false; let shots = 0;
             if (lk.kind === 'product') {
               const g = await garmentOf(lk.productId);
               if (g) { files.push(g); garment = true; }
+            } else if (lk.role === '变装前') {
+              const g = await beforeOf(lk.lookId);
+              files.push(...g); shots = g.length;
             }
             const cur = S.project(pid).styling.looks.find((y) => Number(y.lookId) === Number(lk.lookId));
-            const prompt = lookbookPrompt({ outfit: cur.outfit, garment, styleText: cur.styleText });
+            const prompt = lookbookPrompt({ outfit: cur.outfit, garment, shots, styleText: cur.styleText });
             const images = []; for (const f of files) images.push({ url: await S.dataUrlOfFile(f) });
             const r = await S.providers.image.edit({ prompt, images, localFiles: files, size: '1440x2560' });
             S.recordCost(ctx, r.cost, { kind: 'image', note: `定妆照 第${lk.lookId}套`, label: '定妆照' });
@@ -246,7 +265,8 @@ export async function wholeOutfitRequest(S, p, seg) {
   if (used.length > MAX_LOOK_IMAGES) throw new NonRetryableError(ERR.BAD_INPUT, `一条视频最多换 ${MAX_LOOK_IMAGES} 套不同的衣服，现在是 ${used.length} 套，请让几套穿同一件`);
   const apps = appearances(sb.looks).map((a) => ({ ...a, idx: idxOf.get(Number(a.lookId)) }));
   const names = used.map((x) => x.outfit);
-  const prompt = wholeOutfitPrompt({ scene: st.scene, opening: st.opening, apps, names, total: seg.duration });
+  const first = order.find((x) => Number(x.lookId) === Number(apps[0]?.lookId));
+  const prompt = wholeOutfitPrompt({ scene: st.scene, opening: st.opening, apps, names, total: seg.duration, before: first?.role === '变装前' && first.kind !== 'product' });
   const images = []; for (const x of used) images.push({ url: await S.modelUrl(x.imageKey) });
   return { prompt, images };
 }
@@ -258,7 +278,7 @@ export async function stylingView(S, p, u) {
   const busy = !!S.db.get("SELECT id FROM jobs WHERE project_id=? AND type='styling' AND status IN ('queued','running','waiting')", p.id);
   if (!st?.looks?.length) return { status: busy ? 'planning' : 'none', busy, waiting: false, confirmed: false, scene: '', opening: '', looks: [] };
   const looks = await Promise.all(st.looks.map(async (x) => ({
-    lookId: x.lookId, role: x.role, label: x.role === '变装前' ? '变装前' : `第 ${x.lookId} 套`, outfit: x.outfit, kind: x.kind,
+    lookId: x.lookId, role: x.role, label: x.role === '变装前' ? (x.kind === 'product' ? '变装前' : '变装前 · 和原视频一样') : `第 ${x.lookId} 套`, outfit: x.outfit, kind: x.kind,
     styleText: x.styleText, imageStatus: x.imageStatus, error: x.error || null, imageUrl: x.imageKey ? await u(x.imageKey) : null,
   })));
   return { status: st.status, busy, waiting: !!p.settings.needStyling, confirmed: !!st.confirmedAt, scene: st.scene, opening: st.opening, looks };

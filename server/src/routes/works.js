@@ -713,7 +713,7 @@ export function registerWorkRoutes(app, { need, own, projectView }) {
   /**
    * 变装视频：给每一套衣服选穿哪件（2026-12-17）。
    * body: { items: { "<套号>": { kind: 'product', productId } | { kind: 'plain' } } }  ——只传要改的套，其余沿用
-   *    或 { allSame: productId }  ——「全部用这一件做」（变装前那套仍是普通衣服）
+   *    或 { allSame: productId }  ——「全部用这一件做」（变装前那套仍和原片一样）
    *    已经开始做视频（锁定）后再改：必须带 redo: true，只重做穿这几套的段（按视频重新计费）
    */
   // —— 卡点变装整条生成：造型方案（2026-12-18 D94）——

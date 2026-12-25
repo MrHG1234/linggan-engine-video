@@ -103,7 +103,7 @@ async function boot(tag, { nProd = 2, durs = [1.5, 0.8, 0.8, 0.8] } = {}) {
 const names = (calls) => calls.map((c) => c.name).sort();
 
 test('REUSE-2 再做一条：不重新看，只重新拆解；文件都在自己目录下，和第一次看的结果一样；换了件数照新的裁', { skip }, async () => {
-  const { app, db, S, queue, calls, add, analyze } = await boot('a', { nProd: 3 });
+  const { app, db, S, queue, calls, add, analyze } = await boot('a', { nProd: 3, durs: [1.5, 0.8, 0.8, 0.8, 0.8] });
   await analyze('prj_1', 'bm_1');
   assert.ok(names(calls).includes('looks') && names(calls).includes('shotVision'), String(names(calls)));
   const first = S.project('prj_1').storyboard;
@@ -113,7 +113,7 @@ test('REUSE-2 再做一条：不重新看，只重新拆解；文件都在自己
   const jid = await analyze('prj_2', 'bm_2');
   assert.deepEqual(names(calls), ['analysis'], '只有拆解重新来');
   const sb = S.project('prj_2').storyboard;
-  assert.deepEqual([first.outfitTrim.to, sb.outfitTrim.to, sb.looks.items.length], [3, 2, 2], '件数按这次选的算');
+  assert.deepEqual([first.outfitTrim.to, sb.outfitTrim.to, sb.looks.items.length], [4, 3, 3], '件数按这次选的算（开头那套不占）');
   assert.deepEqual(sb.shots.map((x) => [x.start, x.end]), first.shots.map((x) => [x.start, x.end]));
   assert.deepEqual(sb.styleAnchor, first.styleAnchor);
   assert.doesNotMatch(JSON.stringify(sb) + JSON.stringify(db.all('SELECT * FROM segments WHERE project_id=?', 'prj_2')), /prj_1/, '不引用上一条的文件');
@@ -203,13 +203,13 @@ test('STYLE-1 定妆照同时出：最多 6 张一起，每套拿到自己的衣
   S.autoMapLooks('prj_1');
   const { stylingHandler } = await import('../src/pipeline/outfit-whole.js');
   const edit = S.providers.image.edit; let cur = 0, max = 0; const files = [];
-  S.providers.image.edit = async (o) => { cur++; max = Math.max(max, cur); files.push(o.localFiles); await sleep(60); try { return await edit(o); } finally { cur--; } };
+  S.providers.image.edit = async (o) => { cur++; max = Math.max(max, cur); files.push(o.localFiles); await sleep(400); try { return await edit(o); } finally { cur--; } };
   const job = queue.enqueue({ type: 'styling', accountId: 'acc_t', projectId: 'prj_1', payload: { projectId: 'prj_1' } });
   await stylingHandler(S).run(makeContext(queue, job));
   const st = S.project('prj_1').styling;
   assert.equal(st.status, 'ready'); assert.equal(st.looks.length, 8); assert.equal(max, 6);
   for (const x of st.looks) assert.ok(await S.storage.exists(x.imageKey));
-  assert.ok(files.every((f) => f.length === 3), '两张人物 + 一张衣服');
+  assert.ok(files.every((f) => f.length === 3), '两张人物 + 一张衣服（开头那套是原片截图）');
   assert.equal(new Set(files.map((f) => f[2])).size, 8, '8 套各用各的衣服图');
   // 余额不足
   S.updateProject('prj_1', { styling: { ...st, looks: st.looks.map((x) => ({ ...x, imageStatus: 'pending' })) } });

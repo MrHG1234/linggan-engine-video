@@ -430,7 +430,7 @@ try {
   log('我的作品：已完成 · 可下载、保存 15 天、再做一条停在确认页（不提前看原视频）✓');
 
   // ⑥b 变装视频（2026-12-17）：对标是卡点变装、原片两套衣服，客户只 @ 了一件
-  //     → 确认页提示像换装；看完原视频停下来等补（不扣做视频的钱）；选好两件后每段按对应那套换
+  //     → 确认页提示像换装；开头那套和原片穿得一样、不占件数（D104），所以一件就够：不停下来问，第二套换成客户的
   {
     const vz = await api(`/api/projects/${p.id}/again`, { method: 'POST' });
     const vid = vz.projectId;
@@ -440,29 +440,23 @@ try {
     if (!v.benchmarks.find((b) => b.id === v.selectedBenchmarkId)?.outfitHint) throw new Error('确认页应提示「像是换装视频」');
     const pb = (await api('/api/products', { method: 'POST', body: { name: '黑色吊带裙', sellingPoint: '垂坠显瘦', immutable: '纯黑', assetIds: pa.map((a) => a.id) } })).product;
     // D100：确认页上这条认成 / 选成「卡点变装」（这里只改了库里的标题，开工下载时模拟平台会把原标题写回去，所以显式带上类型）
-    await api(`/api/projects/${vid}/start`, { method: 'POST', body: { brief: `穿这件 @[和田玉手镯](product:${product.id})`, videoType: 'outfit' } });
-    v = await until('变装：看完原视频停下来等补产品', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); return x.looks?.waiting && x; }, 300000);
-    if (v.looks.items.length !== 2 || v.looks.need !== 2 || v.looks.have !== 1) throw new Error(`应识别出 2 套、需要 2 件、已选 1 件：${JSON.stringify({ n: v.looks.items.length, need: v.looks.need, have: v.looks.have })}`);
-    const vidCost = () => db.get("SELECT COUNT(*) n FROM cost_ledger WHERE project_id=? AND kind='video'", vid).n;
-    if (vidCost()) throw new Error('等补产品时不该扣做视频的钱');
-    if (!v.segments.length || v.segments.some((s) => !s.looks.length)) throw new Error('每段都要知道自己穿第几套');
-    log(`变装：确认页提示像换装 ✓；识别出 ${v.looks.items.length} 套（换装点 ${v.looks.items.slice(1).map((x) => x.ranges[0][0].toFixed(1) + 's').join('、')}），只选了 1 件 → 停下来等补、0 笔视频费 ✓`);
-    const r = await api(`/api/projects/${vid}/looks`, { method: 'PUT', body: { items: { 1: { kind: 'product', productId: product.id }, 2: { kind: 'product', productId: pb.id } } } });
-    if (r.project.looks.waiting) throw new Error('选好后还在等');
-    v = await until('变装：选好后每段做完', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); return x.segments.length && x.readyCount === x.segments.length && x; }, 400000);
-    const names = { [product.id]: '和田玉手镯', [pb.id]: '黑色吊带裙' };
+    await api(`/api/projects/${vid}/start`, { method: 'POST', body: { brief: `穿这件 @[黑色吊带裙](product:${pb.id})`, videoType: 'outfit' } });
+    v = await until('变装：每段做完', async () => { const x = await proj(vid); if (failed(x)) throw new Error(failed(x).error); if (x.looks?.waiting) throw new Error('一件就够换一次，不该停下来等'); return x.segments.length && x.readyCount === x.segments.length && x; }, 600000);
+    if (v.looks.items.length !== 2 || v.looks.need !== 1 || v.looks.have !== 1) throw new Error(`应识别出 2 套、要换 1 套、已选 1 件：${JSON.stringify({ n: v.looks.items.length, need: v.looks.need, have: v.looks.have })}`);
+    if (v.looks.items[0].role !== '变装前' || v.looks.items[0].binding?.kind !== 'plain' || v.looks.items[1].binding?.productId !== pb.id) throw new Error(`开头那套应和原片一样、第二套才换：${JSON.stringify(v.looks.items.map((x) => [x.role, x.binding]))}`);
+    if (v.segments.some((s) => !s.looks.length)) throw new Error('每段都要知道自己穿第几套');
     for (const s of v.segments) {
-      const req = JSON.parse(db.get('SELECT request FROM candidates WHERE segment_id=? ORDER BY created_at DESC LIMIT 1', s.id)?.request || '{}');
-      const want = [...new Set(s.looks.map((x) => (x.id === 1 ? names[product.id] : names[pb.id])))];
-      for (const w of want) if (!String(req.draftPrompt || '').includes(w)) throw new Error(`第 ${s.index + 1} 段（${s.looks.map((x) => x.label).join('+')}）的提示词里没有「${w}」`);
-      if (want.length === 1 && String(req.draftPrompt || '').includes(want[0] === '黑色吊带裙' ? '和田玉手镯' : '黑色吊带裙')) throw new Error(`第 ${s.index + 1} 段混进了另一套的产品`);
+      const draft = String(JSON.parse(db.get('SELECT request FROM candidates WHERE segment_id=? ORDER BY created_at DESC LIMIT 1', s.id)?.request || '{}').draftPrompt || '');
+      const ids = s.looks.map((x) => x.id);
+      if (ids.includes(1) && !/原来那套衣服，款式、颜色和搭配都和/.test(draft)) throw new Error(`第 ${s.index + 1} 段是变装前，提示词应写明穿原片那套：${draft.slice(0, 200)}`);
+      if (ids.includes(2) !== draft.includes('黑色吊带裙')) throw new Error(`第 ${s.index + 1} 段（${s.looks.map((x) => x.label).join('+')}）的产品写错了：${draft.slice(0, 200)}`);
     }
     if (!(await proj(vid)).looks.locked) throw new Error('开始做视频后对位应锁住');
     // 2026-12-25（D102）：卡点变装的标题照原片一字不改放回去，不自动写新的
     const vtc = JSON.parse(db.get('SELECT settings FROM projects WHERE id=?', vid).settings).textContract || [];
     if (!vtc.length || vtc.some((t) => t.action !== 'delete' && !(t.verbatim && t.text === t.original))) throw new Error(`变装的字应照原片一字不改：${JSON.stringify(vtc).slice(0, 300)}`);
     if ((await proj(vid)).textsKept !== vtc.some((t) => t.verbatim)) throw new Error('变装：成片页应写明标题照原视频放回去');
-    log(`变装：选好两件 → ${v.segments.length} 段各按自己那套换（${v.segments.map((s) => s.looks.map((x) => x.name).join('→')).join(' / ')}）✓；开始做后对位锁住 ✓`);
+    log(`变装：确认页提示像换装 ✓；识别出 2 套（换装点 ${v.looks.items[1].ranges[0][0].toFixed(1)}s），只选 1 件也不停；${v.segments.length} 段开头照原片穿、转场后才换（${v.segments.map((s) => s.looks.map((x) => x.name).join('→')).join(' / ')}）✓；开始做后对位锁住 ✓`);
   }
 
   // ⑥c 口播长度适配（2026-12-17）：@ 自己的口播稿

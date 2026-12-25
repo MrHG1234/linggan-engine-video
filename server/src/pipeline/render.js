@@ -86,13 +86,15 @@ export function buildPrompt({ engine, person, products, relay, productName, extr
   const talk = speech && String(speech.text || '').trim();
   const talkHead = talk ? `${V.startsWith('参考') ? `以${V}为母版` : `参考${V}`}，保持人物的动作和神态，将口播稿改成："${talk}"${speech.voiceRef ? `，人物音色参考${speech.voiceRef}` : ''}，若有字幕和花字，根据口播稿的内容同步更改字幕和花字，不要乱码。` : '';
   const lines = [talk ? talkHead : `${head}，保持${V}中的${keep}不变。`];
-  if (plainOnly) lines.push(`这一段是变装前的状态：${V}中人物的穿着保持${V}里的日常风格（同类近似款），展示方式跟随${V}。`);
+  if (plainOnly && plan.every((x) => x.before)) lines.push(`这一段是变装前的状态，还没换衣服：人物穿的就是${V}里原来那套衣服，款式、颜色和搭配都和${V}一样，展示方式跟随${V}。`);
+  else if (plainOnly) lines.push(`这一段是变装前的状态：${V}中人物的穿着保持${V}里的日常风格（同类近似款），展示方式跟随${V}。`);
   else if (multi) {
     lines.push(`${V}是卡点变装视频，这一段里人物按时间先后换装：`);
     for (const x of plan) {
       const L = x.productIdx == null ? [] : labelsOf(x.productIdx);
       const t = `${fmtSec(x.start)}~${fmtSec(x.end)}秒`;
-      if (x.productIdx == null) lines.push(`${t}：人物穿着保持${V}里的日常风格（同类近似款）。`);
+      if (x.before) lines.push(`${t}：变装前，人物穿的就是${V}里原来那套衣服，款式、颜色和搭配都和${V}一样。`);
+      else if (x.productIdx == null) lines.push(`${t}：人物穿着保持${V}里的日常风格（同类近似款）。`);
       else if (L.length) lines.push(`${t}：人物穿${L.join('、')}中的${x.name || '产品'}，款式、颜色、材质和细节以${L.join('、')}为准。`);
       else lines.push(`${t}：人物换穿${x.name || '客户的产品'}。`);
     }
@@ -126,8 +128,8 @@ export function segmentLookPlan(S, p, seg) {
   for (const x of plan) {
     const idx = x.product ? Math.max(0, prods.findIndex((y) => y.productId === x.product.productId)) : null;
     const last = out[out.length - 1];
-    if (last && last.productIdx === idx) { last.end = x.end; continue; }
-    out.push({ start: x.start, end: x.end, name: x.product?.name || '', productIdx: idx, look: x.look });
+    if (last && last.productIdx === idx && !last.before === !x.before) { last.end = x.end; continue; }
+    out.push({ start: x.start, end: x.end, name: x.product?.name || '', productIdx: idx, look: x.look, ...(x.before ? { before: true } : {}) });
   }
   return out;
 }
@@ -366,7 +368,7 @@ function mergeImmutable(prods) {
 }
 /** 给质检看的「这一段先后穿什么」 */
 function lookNoteOf(plan, prods) {
-  return plan.map((x) => `${fmtSec(x.start)}~${fmtSec(x.end)} 秒${x.productIdx == null ? '人物穿日常衣服（不展示客户产品）' : `人物穿「${prods[x.productIdx]?.name || '产品'}」`}`).join('；');
+  return plan.map((x) => `${fmtSec(x.start)}~${fmtSec(x.end)} 秒${x.before ? '变装前，人物穿和原视频一样的衣服（不展示客户产品）' : x.productIdx == null ? '人物穿日常衣服（不展示客户产品）' : `人物穿「${prods[x.productIdx]?.name || '产品'}」`}`).join('；');
 }
 
 /** 这一段开头和上一段结尾穿的不是同一件（卡点变装的硬切点）：不接上一段末帧，否则会把上一套衣服带进来 */
@@ -397,7 +399,7 @@ async function runQc(S, ctx, p, cand, videoFile, dir, person, seg) {  const { du
     ...(p.storyboard?.timeline?.custom ? subsInSegment(sc0?.lines, seg).map((x) => x.text) : []),
   ] : [];
   const qc = await S.llm(ctx, 'qc', { productName: segmentProductName(S, p, seg) || p.product?.name || '产品', immutable: plan ? mergeImmutable(segProds) : p.product?.immutable, hasPerson: persons.length > 0, hasProduct: prods.length > 0,
-    noProduct: !!plan && plan.every((x) => x.productIdx == null), keepOutfit: !plan && !prods.length && !p.product?.name, lookNote: plan && plan.length > 1 ? lookNoteOf(plan, segProds) : '', maskUsed: cand.mask && cand.mask !== 'none', textMode: tmode, expectTexts }, {
+    noProduct: !!plan && plan.every((x) => x.productIdx == null), before: !!plan && plan.every((x) => x.before), keepOutfit: !plan && !prods.length && !p.product?.name, lookNote: plan && plan.length > 1 ? lookNoteOf(plan, segProds) : '', maskUsed: cand.mask && cand.mask !== 'none', textMode: tmode, expectTexts }, {
     vision: true, model: S.cfg.vision.qcModel, images: [...prods, ...persons, ...frames], meta: { candidateId: cand.id, maskBarsDrawn: cand._maskBarsDrawn, hasPerson: persons.length > 0 }, label: `第 ${seg.idx + 1} 段检查`,
   });
   return { ...qc, score: qcScore(qc) };
@@ -1295,7 +1297,7 @@ function lookLinesOf(S, p, s) {
   const plan = lookPlanOf(S, p, s);
   if (!plan) return null;
   const items = p.storyboard?.looks?.items || [];
-  return plan.map((x) => ({ start: x.start + (Number(s.start) || 0), end: x.end + (Number(s.start) || 0), original: items.find((y) => y.id === x.look)?.desc || '', product: x.product?.name || null, immutable: x.product ? immutableOther(x.product) : '' }));
+  return plan.map((x) => ({ start: x.start + (Number(s.start) || 0), end: x.end + (Number(s.start) || 0), original: items.find((y) => y.id === x.look)?.desc || '', product: x.product?.name || null, immutable: x.product ? immutableOther(x.product) : '', ...(x.before ? { before: true } : {}) }));
 }
 const immutableOther = (pr) => pr?.immutable?.other || '';
 const lastFrameOf = (S, cid) => (cid ? S.db.get('SELECT last_frame_key FROM candidates WHERE id=?', cid)?.last_frame_key : null);

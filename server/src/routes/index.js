@@ -886,14 +886,13 @@ async function looksView(S, p, u) {
   const looks = p.storyboard?.looks;
   if (!looks?.detected) return null;
   const map = p.look_map?.items || {};
-  // 还没对好时给个建议（按 @ 的顺序；变装前那套建议普通衣服），制作页的下拉框先按它填好，客户只补缺的
+  // 还没对好时给个建议（按 @ 的顺序；变装前那套和原片一样），制作页的下拉框先按它填好，客户只补缺的
   const prods = S.mentionedProducts(p);
   const suggest = {};
   if (!p.look_map?.confirmedAt) {
     let k = 0;
-    const need = looks.items.filter((x) => x.role !== '变装前').length;
     for (const x of looks.items) {
-      if (x.role === '变装前' && prods.length <= need) { suggest[x.id] = 'plain'; continue; }
+      if (x.role === '变装前') { suggest[x.id] = 'plain'; continue; }
       suggest[x.id] = prods[k]?.productId || null;
       k++;
     }
@@ -951,7 +950,7 @@ function segLooksView(S, p, s) {
   return [...new Set(s.look_spans.map((x) => x.look))].map((id) => {
     const b = p.look_map?.items?.[id];
     const snap = b?.kind === 'product' ? S.productSnapshot(p.account_id, b.productId) : null;
-    return { id, label: `第 ${id} 套`, name: b?.kind === 'plain' ? '普通衣服' : snap?.name || '' };
+    return { id, label: `第 ${id} 套`, name: b?.kind === 'plain' ? (p.storyboard.looks.items.find((x) => x.id === id)?.role === '变装前' ? '和原视频一样' : '普通衣服') : snap?.name || '' };
   });
 }
 

@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { readFileSync, copyFileSync } from 'node:fs';
 import { id as newId, now, j } from '../db/index.js';
-import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
+import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, markBefore, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
 import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
 import { NonRetryableError, CancelledError } from '../queue/index.js';
 import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround, calibrateTexts } from './texts.js';
@@ -798,6 +798,8 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       }
       // 换装点对齐到原片真实的转场帧（不花钱，ffmpeg 量帧差）：整条生成时模型照提示词里的时间换装，时间要准到帧
       let looks = await ctx.step('looks_snap', async () => snapLooks(S, ctx, looksRes, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
+      // 开头那套是「变装前」：先穿和原片一样的衣服，第一次转场才换成客户选的（D104）
+      looks = markBefore(looks, { outfit: (await vtypeJob)?.key === 'outfit' });
       // 卡点变装（换得多、每套很短）：整条一次交给视频模型生成，不切段（2026-12-18 D94）
       // 衣服不够：只做前面够的那几套，后面的原片不用（2026-12-25 用户定，D102）。件数记进检查点，中途重试时截点不变
       const { have } = await ctx.step('looks_have', async () => ({ have: S.mentionedProducts(S.project(p.id)).length }));
@@ -807,7 +809,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       if (outfitWhole) outfitTrim = trimLooks(allLooks, have, { maxItems: MAX_LOOK_IMAGES }); // 整条生成一次最多收 10 张定妆照
       if (outfitTrim) {
         looks = outfitTrim.looks; useLen = outfitTrim.cutAt;
-        ctx.log(`原片换了 ${outfitTrim.from} 套，你选了 ${have} 件（一条最多 ${MAX_LOOK_IMAGES} 套）：只做前 ${outfitTrim.to} 套，用原片前 ${useLen.toFixed(2)} 秒，后面的不做`);
+        ctx.log(`原片换了 ${outfitTrim.from} 套，你选了 ${have} 件（一条最多 ${MAX_LOOK_IMAGES} 套）：只做前 ${outfitTrim.to} 套${looks.items[0].role === '变装前' ? '（开头那套和原片穿得一样）' : ''}，用原片前 ${useLen.toFixed(2)} 秒，后面的不做`);
       }
       if (!outfitWhole && timeline0(S, p) && looks?.detected) { ctx.log('用你自己的口播稿：按口播做，不按换装分段'); looks = { ...looks, detected: false }; }
       if (outfitWhole) ctx.log(`卡点变装：${looks.items.length} 套、每套很短，整条一次生成（先出造型方案和定妆照，出好直接接着做）`);

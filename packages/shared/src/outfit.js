@@ -206,9 +206,20 @@ export function snapLooksToCuts(looks, cuts = [], { maxOff = 0.35 } = {}) {
 }
 
 /**
+ * 开头那一套 = 「变装前」（2026-12-25 用户定，D104）：模特先穿和原片一样的衣服，第一次转场才换成客户选的。
+ * 不看 AI 给的 role——线上那条 13 套没有一套标成变装前，结果一开场就换上了客户的衣服。
+ * outfit = 类型已定为卡点变装；没定类型、AI 又看成一件件展示的（多款展示）不动。
+ */
+export function markBefore(looks, { outfit = false } = {}) {
+  if (!looks?.detected || !looks.items?.length || (!outfit && looks.kind === '多款展示')) return looks;
+  const allBefore = looks.items.slice(1).every((x) => x.role === '变装前'); // 全标成变装前就没有一套能换了
+  return { ...looks, items: looks.items.map((x, i) => (i === 0 ? { ...x, role: '变装前' } : allBefore ? { ...x, role: '主推' } : x)) };
+}
+
+/**
  * 衣服不够时只做前面够的那几套（2026-12-25 用户定，D102）：在「放不下的那一套」第一次出现的地方截断，后面的原片不用。
- * have = 客户 @ 了几件；变装前那套穿普通衣服、不占件数；maxItems = 最多做几套（整条生成一次最多收 10 张定妆照）。
- * 返回 { looks, cutAt, from, to }；够用、或截完剩不到 2 套（看不出换装）返回 null。
+ * have = 客户 @ 了几件；变装前那套穿和原片一样的衣服、不占件数；maxItems = 最多做几套（整条生成一次最多收 10 张定妆照）。
+ * 返回 { looks, cutAt, from, to }；够用、截完剩不到 2 套（看不出换装）或不到 2 秒（视频模型最短 2 秒）返回 null。
  */
 export function trimLooks(looks, have, { maxItems = Infinity } = {}) {
   if (!looks?.detected || !(have > 0)) return null;
@@ -216,6 +227,7 @@ export function trimLooks(looks, have, { maxItems = Infinity } = {}) {
   const stop = looks.items.findIndex((x, i) => { if (x.role !== '变装前') n++; return n > have || i >= maxItems; });
   if (stop < 2) return null; // -1 = 都放得下；0 / 1 = 截完只剩一套
   const cutAt = looks.items[stop].ranges[0][0];
+  if (cutAt < 2) return null;
   const clip = (rs) => rs.filter(([a]) => a < cutAt - 1e-3).map(([a, b]) => [a, Math.min(b, cutAt)]);
   const items = looks.items.slice(0, stop).map((x) => { const ranges = clip(x.ranges); return { ...x, ranges, seconds: r3(ranges.reduce((s, [a, b]) => s + (b - a), 0)) }; });
   return {

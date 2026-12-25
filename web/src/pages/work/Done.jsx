@@ -133,7 +133,7 @@ export default function Done({ p, reload }) {
   };
   // 这一版换了什么：只按这条作品的真实数据说（2026-12-17：背景 / 人物不选就是用原视频的；没口播不说「换成新说法」）
   const spoken = (sc?.lines || []).filter((l) => l.text).length;
-  const looked = (p.looks?.items || []).filter((x) => x.binding).map((x) => `第 ${x.id} 套 ${x.binding.kind === 'plain' ? '普通衣服' : x.binding.name}`);
+  const looked = (p.looks?.items || []).filter((x) => x.binding).map((x) => `第 ${x.id} 套 ${x.binding.kind === 'plain' ? (x.role === '变装前' ? '和原视频一样' : '普通衣服') : x.binding.name}`);
   const changed = [
     ['背景', p.sceneRef ? `换成你的背景图${p.sceneRef.name ? `「${p.sceneRef.name}」` : ''}` : p.sceneKeep ? '保持原视频的背景' : '换成和原视频相近的场景'],
     ['人物', p.person?.name ? `换成「${p.person.name}」` : '用原视频里的人'],

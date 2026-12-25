@@ -532,7 +532,7 @@ ${PRIORITY}
   ]
 }`;
       const anyLooks = (segments || []).some((s) => Array.isArray(s.looks) && s.looks.length);
-      const user = `客户产品：${productName}\n不可变属性：${immutableText(immutable) || '（未填写）'}\n${brief ? `补充需求：${brief}\n` : ''}${styleAnchor ? `统一风格锚：${JSON.stringify(styleAnchor)}\n` : ''}${anyLooks ? `\n【这是一条变装视频】原片里人物换了好几套衣服，每段后面写了「穿搭」：这一段每个时间段原片穿的是什么、要换成客户的哪件产品。每段的替换要求以它自己的穿搭为准，不要把别的段的产品写进来；写「保持日常穿着」的时间段不换成客户产品，只换成同类近似款。\n` : ''}\n逐段分镜：\n${segments.map((s) => `【段 ${s.index}】${s.start.toFixed(1)}-${s.end.toFixed(1)}s（${s.duration.toFixed(1)} 秒）${s.part ? `｜结构角色：${s.part}` : ''}${s.purpose ? `｜这一段要达成：${s.purpose}` : ''}${lookLine(s.looks)}\n${s.shots.map((x) => `  镜头#${x.index} ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}${x.vision?.productDesc ? `；原产品：${x.vision.productDesc}` : ''}${x.vision?.textOverlay ? `；花字：${x.vision.textOverlay}` : ''}`).join('\n')}`).join('\n')}`;
+      const user = `客户产品：${productName}\n不可变属性：${immutableText(immutable) || '（未填写）'}\n${brief ? `补充需求：${brief}\n` : ''}${styleAnchor ? `统一风格锚：${JSON.stringify(styleAnchor)}\n` : ''}${anyLooks ? `\n【这是一条变装视频】原片里人物换了好几套衣服，每段后面写了「穿搭」：这一段每个时间段原片穿的是什么、要换成客户的哪件产品。每段的替换要求以它自己的穿搭为准，不要把别的段的产品写进来；写「不换」的时间段衣服照原片原样保留；写「保持日常穿着」的时间段不换成客户产品，只换成同类近似款。\n` : ''}\n逐段分镜：\n${segments.map((s) => `【段 ${s.index}】${s.start.toFixed(1)}-${s.end.toFixed(1)}s（${s.duration.toFixed(1)} 秒）${s.part ? `｜结构角色：${s.part}` : ''}${s.purpose ? `｜这一段要达成：${s.purpose}` : ''}${lookLine(s.looks)}\n${s.shots.map((x) => `  镜头#${x.index} ${x.vision?.shotType || ''}/${x.vision?.scale || ''}/${x.vision?.camera || ''}：${x.vision?.action || ''}${x.vision?.productDesc ? `；原产品：${x.vision.productDesc}` : ''}${x.vision?.textOverlay ? `；花字：${x.vision.textOverlay}` : ''}`).join('\n')}`).join('\n')}`;
       return { system, user };
     },
   },
@@ -548,10 +548,10 @@ ${PRIORITY}
 现在要按原视频一模一样的镜头、构图、走位、节奏和转场重拍一条，只换三样：开头动作、每套的衣服和妆造、背景的细节。请你写：
 1. scene：背景要「近似原视频」——空间结构、门窗和家具的位置、整体明暗和色调都保持和原视频一样，只改 2~4 处表面细节（例如墙面换成相近的颜色、地面换成相近的材质或纹理、门或柜子换一种相近的颜色、小摆件换成别的小物件）。不要换装修风格，不要改门洞或家具的形状，不要加大件东西。用一句话写清楚改哪几处、改成什么。
 2. opening：重新编 0~${Number(firstChange).toFixed(2)} 秒的人物动作（不要照原视频的动作），符合原视频的风格和气质；机位和景别不动，人物在画面中的位置范围也和原视频一样；动作结束时人物停在第一次转场前那一帧里人物所在的位置（远近和大小都和那一帧一样，那一帧人在远处就停在远处）、面向镜头，方便接上第一次转场。写成一段具体的动作描述（分 2~3 个动作，带大概时间点）。
-3. looks：给清单里每一套配造型：发型（hair）、妆容（makeup）、发饰和首饰（accessories）、鞋子（shoes），要和这套衣服的风格匹配（例如旗袍配盘发 / 发簪 / 珍珠、红唇；西装配利落发型；夹克牛仔配高马尾），整条视频是同一个人、气质统一；相邻两套的造型要有明显变化，让每次卡点都有冲击力；发型变化要合理（同一个人的头发可以盘起、扎起或放下）。「变装前」那套照原视频的日常风格。
+3. looks：给清单里每一套配造型：发型（hair）、妆容（makeup）、发饰和首饰（accessories）、鞋子（shoes），要和这套衣服的风格匹配（例如旗袍配盘发 / 发簪 / 珍珠、红唇；西装配利落发型；夹克牛仔配高马尾），整条视频是同一个人、气质统一；相邻两套的造型要有明显变化，让每次卡点都有冲击力；发型变化要合理（同一个人的头发可以盘起、扎起或放下）。${looks.some((l) => l.keep) ? '「变装前」那套不换衣服，人物就是附图里的样子：发型、妆容、首饰（背着包也写上）、鞋子都照附图里看到的写，不要另外设计。' : '「变装前」那套照原视频的日常风格。'}
 所有文字都直接描述，不要用「图1」「图2」「第二张图」这种说法指代画面或位置（视频模型那边的图片编号是另一套，会看错）：位置写成具体的地方，例如「走廊口正中」「门框右侧」。
 只输出 JSON：{"scene":"…","opening":"…","looks":[{"lookId":1,"hair":"…","makeup":"…","accessories":"…","shoes":"…"}]}`;
-      const user = '每套衣服：\n' + (looks || []).map((l) => `lookId ${l.lookId}（${l.time}秒${l.role ? `，${l.role}` : ''}，原视频穿：${l.original}）→ 换成：${l.outfit}`).join('\n');
+      const user = '每套衣服：\n' + (looks || []).map((l) => `lookId ${l.lookId}（${l.time}秒${l.role ? `，${l.role}` : ''}，原视频穿：${l.original}）→ ${l.keep ? '不换，和原视频穿得一样' : `换成：${l.outfit}`}`).join('\n');
       return { system, user };
     },
   },
@@ -699,13 +699,13 @@ ${mustKeep.length ? `8. 不写时长、画幅、分辨率、帧率等提交参�
     customerLabel: '分段制作',
     source: '基线版本-完整流程与提示词.md 环节 10「质检回看」systemPrompt（只对照流程找漏做/做错，不发表审美意见）；对照表改为视频：产品不可变属性、人脸一致、打码黑条、原产品残影、畸形/闪烁/乱码',
     model: 'VISION_QC_MODEL（默认 qwen3.7-plus）',
-    build({ productName, immutable, hasPerson, hasProduct = true, maskUsed, textMode = 'overlay', expectTexts = [], noProduct = false, keepOutfit = false, lookNote = '' }) {
+    build({ productName, immutable, hasPerson, hasProduct = true, maskUsed, textMode = 'overlay', expectTexts = [], noProduct = false, before = false, keepOutfit = false, lookNote = '' }) {
       const system = `你是视频替换流程的质检员。你不是审美的裁判，也不发表个人意见。你唯一的工作是：拿着「对照表」逐项核对生成视频的抽帧，找出「流程要求做了、但成品里漏了或做错了」的地方，并打分。
 
 你会依次收到：${hasProduct ? '产品参考图（若干）、' : ''}${hasPerson ? '人物参考图（若干）、' : ''}生成视频的抽帧（按时间顺序，每张前有标注）。
 
 【对照表（唯一标准）】
-1. 产品还原：${keepOutfit ? '这条作品不换产品，只换口播：人物的服装、配饰和手里的东西保持原视频的样子，各帧之间款式和颜色一致就算合格（productScore 按这个打）；衣服被换成别的款式或颜色即为问题。' : noProduct ? '这一段是变装前的状态，人物穿日常衣服，不展示客户产品：衣服完整、自然、前后帧一致就算合格（productScore 按这个打）；画面里不应出现原视频的那件衣服的明显残影。' : hasProduct ? `${lookNote ? `这一段人物按时间先后换装（${lookNote}），每个时间段分别对照对应的产品参考图。` : ''}画面中的产品必须是「${productName}」，款式/形状/颜色/材质/纹理/比例与参考图一致。不可变属性：${immutableText(immutable) || '（未填写，按参考图判断）'}。数量、颜色、LOGO 任一不符即为严重问题。` : `客户没有提供产品图：画面中的「${productName}」要完整、自然、前后帧一致（没有参考图可比，productScore 按完整度和一致性打）。`}
+1. 产品还原：${keepOutfit ? '这条作品不换产品，只换口播：人物的服装、配饰和手里的东西保持原视频的样子，各帧之间款式和颜色一致就算合格（productScore 按这个打）；衣服被换成别的款式或颜色即为问题。' : before ? '这一段是变装前的状态，人物穿的就是原视频那套衣服，不展示客户产品：衣服完整、自然、前后帧一致就算合格（productScore 按这个打）；和原视频的衣服一样是对的，不算残留。' : noProduct ? '这一段是变装前的状态，人物穿日常衣服，不展示客户产品：衣服完整、自然、前后帧一致就算合格（productScore 按这个打）；画面里不应出现原视频的那件衣服的明显残影。' : hasProduct ? `${lookNote ? `这一段人物按时间先后换装（${lookNote}），每个时间段分别对照对应的产品参考图。` : ''}画面中的产品必须是「${productName}」，款式/形状/颜色/材质/纹理/比例与参考图一致。不可变属性：${immutableText(immutable) || '（未填写，按参考图判断）'}。数量、颜色、LOGO 任一不符即为严重问题。` : `客户没有提供产品图：画面中的「${productName}」要完整、自然、前后帧一致（没有参考图可比，productScore 按完整度和一致性打）。`}
 2. 人脸一致：${hasPerson ? '人物要能一眼认出是参考图里的同一个人；各帧之间是同一个人。' : '各帧之间人物保持同一个人（客户未提供人物参考）。'}
 3. 打码黑条：画面里不得出现黑色长条/色块遮挡眼睛或脸部（${maskUsed ? '本段参考视频做过眼部打码，模型可能把黑条也画进成片，务必仔细检查' : '一般不会出现，但仍需检查'}）。出现即严重问题。
 4. 原产品残影：转场、叠化、运动模糊帧里不得残留原视频产品的影子或轮廓。出现即严重问题。
@@ -843,7 +843,7 @@ lines 只需列出改动的句子。`;
 /** 逐段分镜里的「穿搭」一行（变装视频才有） */
 function lookLine(looks) {
   if (!Array.isArray(looks) || !looks.length) return '';
-  return `\n  穿搭：${looks.map((x) => `${Number(x.start).toFixed(1)}-${Number(x.end).toFixed(1)}s 原片穿「${x.original || '未知'}」→ ${x.product ? `换成客户的「${x.product}」${x.immutable ? `（不可变：${x.immutable}）` : ''}` : '保持日常穿着（同类近似款，不换成客户产品）'}`).join('；')}`;
+  return `\n  穿搭：${looks.map((x) => `${Number(x.start).toFixed(1)}-${Number(x.end).toFixed(1)}s 原片穿「${x.original || '未知'}」→ ${x.product ? `换成客户的「${x.product}」${x.immutable ? `（不可变：${x.immutable}）` : ''}` : x.before ? '不换，变装前穿的就是原片这一套（款式、颜色都一样）' : '保持日常穿着（同类近似款，不换成客户产品）'}`).join('；')}`;
 }
 
 export function immutableText(im) {

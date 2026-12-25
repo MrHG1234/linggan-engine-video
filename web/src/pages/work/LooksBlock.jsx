@@ -1,5 +1,5 @@
 // 变装视频（2026-12-17）：原视频换了几套衣服，客户给每一套选穿哪件。
-// 服务端按 @ 的顺序自动对好（这里可以改）；衣服不够就只做前几套（L.trim），少到看不出换装才停下来等这里选。
+// 开头那套是变装前，和原视频穿得一样，不占你选的衣服（D104）；后面的按 @ 的顺序自动对好（这里可以改）；衣服不够就只做前几套（L.trim），少到看不出换装才停下来等这里选。
 // 第一段开始做视频后锁住：再改某一套，只重做穿这一套的那几段（按视频重新扣积分，先问一下）。
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Shirt } from 'lucide-react';
@@ -33,6 +33,8 @@ export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen 
   const chosen = Object.values(vals).filter((v) => v && v !== PLAIN);
   const sameAll = chosen.length > 1 && new Set(chosen).size === 1;
   const noneProduct = !chosen.length;
+  const before = L.items[0]?.role === '变装前';
+  const extra = before && L.confirmed && !L.trim ? L.have - L.need : 0;
   // 锁定后改了哪几套 → 要重做哪几段（只算已经开始做过的段）
   const redoSegs = (p.segments || []).filter((s) => (s.looks || []).some((x) => changed.includes(String(x.id))) && s.view.key !== 'todo');
 
@@ -80,7 +82,8 @@ export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen 
             : L.locked ? '换某一套：在这里改了再保存，只重做穿这一套的那几段。'
               : '每一套穿哪件，开始做视频前都能改。'}
         </div>
-        {L.trim && <div className="xs faint" style={{ marginBottom: 10 }}>{L.trim.capped ? `一条视频最多换 ${L.trim.to} 套` : '你选的衣服不够换完整条'}，所以只用原视频前 {L.trim.cutAt.toFixed(1)} 秒，后面的不做。{L.trim.capped ? '' : '想做更多套，多 @ 几件再做一条。'}</div>}
+        {before && <div className="xs faint" style={{ marginBottom: 10 }}>开头那套和原视频穿得一样，从第一次转场开始换成你选的衣服。{extra > 0 ? `这条后面只换 ${L.need} 套，你选的 ${L.have} 件里最后 ${extra} 件没用上。` : ''}</div>}
+        {L.trim && <div className="xs faint" style={{ marginBottom: 10 }}>{L.trim.capped ? `一条视频最多换 ${L.need} 套你的衣服` : '你选的衣服不够换完整条'}，所以只用原视频前 {L.trim.cutAt.toFixed(1)} 秒，后面的不做。{L.trim.capped ? '' : '想做更多套，多 @ 几件再做一条。'}</div>}
         <div className="looks-list">
           {L.items.map((x) => {
             const id = String(x.id);
@@ -98,7 +101,7 @@ export default function LooksBlock({ p, reload, bridge, finalizing, defaultOpen 
                   <Picker value={v} disabled={finalizing} placeholder="选一件" onChange={(nv) => pick(id, nv)}
                     options={[...prods.map((y) => ({ value: y.id, label: y.name, sub: '我的产品', thumb: y.thumb })),
                       ...(v && v !== PLAIN && !prod ? [{ value: v, label: x.binding?.name || '已选的产品', thumb: x.binding?.coverUrl }] : []),
-                      { value: PLAIN, label: '保持普通衣服', sub: '这一套不是要卖的', icon: Shirt }]}
+                      x.role === '变装前' ? { value: PLAIN, label: '和原视频一样', sub: '第一次转场前先穿这套', icon: Shirt } : { value: PLAIN, label: '保持普通衣服', sub: '这一套不是要卖的', icon: Shirt }]}
                     actions={[{ value: NEW, label: '新加一个产品' }]} />
                 </div>
               </div>

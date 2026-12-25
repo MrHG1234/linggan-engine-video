@@ -191,7 +191,7 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
       return out;
     },
     /**
-     * 变装视频：按 @ 的顺序给每一套衣服对上产品（变装前那一套默认保持普通衣服）。
+     * 变装视频：按 @ 的顺序给每一套衣服对上产品（变装前那一套穿和原片一样的，@ 得再多也不占）。
      * 产品不够时不写，返回 null（调用方停下来等客户补）；force=true 时不够的套用最后一个产品补齐（「全部用这一件做」）。
      */
     autoMapLooks(pid, { force = false } = {}) {
@@ -205,7 +205,7 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
       const items = {};
       let k = 0;
       for (const x of looks.items) {
-        if (x.role === '变装前' && prods.length <= need.length) { items[x.id] = { kind: 'plain' }; continue; }
+        if (x.role === '变装前') { items[x.id] = { kind: 'plain' }; continue; }
         items[x.id] = { kind: 'product', productId: prods[Math.min(k, prods.length - 1)].productId };
         k++;
       }

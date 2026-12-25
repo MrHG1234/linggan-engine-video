@@ -1,5 +1,5 @@
 // 2026-12-25 D102（用户定）：
-//   ① 衣服不够不再停下来等：只 @ 了 N 件就只做原片前 N 套，后面的原片不用
+//   ① 衣服不够不再停下来等：只 @ 了 N 件就只换 N 套（开头那套和原片一样、不占件数，D104），后面的原片不用
 //   ② 定妆照出好直接做视频，不用客户确认；有哪张没出来先自动再出一次，还不行才停
 //   ③ 原片标题照原样放回去（线上 prj_fb030d2b：D101 改成只擦不加后，开头「答应我！这个春天就这么穿」整个没了）
 import { test } from 'node:test';
@@ -138,14 +138,14 @@ async function boot(tag, nProd, durs) {
   return { app, db, S, queue, run, analyze, makeContext, YieldSignal, WaitSignal };
 }
 
-test('FLOW-1：5 套的原片只 @ 了 3 件 → 看原视频直接裁成前 3 套；不停下来问、定妆照出好不等确认，直接开始做视频', { skip: !process.env.FFMPEG_PATH }, async () => {
+test('FLOW-1：5 套的原片只 @ 了 3 件 → 开头那套照原片、再换 3 套，后面裁掉；不停下来问、定妆照出好不等确认，直接开始做视频', { skip: !process.env.FFMPEG_PATH }, async () => {
   const { app, db, S, queue, run, analyze, makeContext, YieldSignal } = await boot('a', 3, [1.5, 0.8, 0.8, 0.8, 0.8]);
   await analyze();
   let p = S.project('prj_t');
   const sb = p.storyboard;
   assert.equal(sb.outfitWhole, true, '仍是整条一次生成');
-  assert.deepEqual([sb.outfitTrim.from, sb.outfitTrim.to, sb.looks.items.length, sb.outfitTrim.capped], [5, 3, 3, undefined]);
-  assert.ok(Math.abs(sb.outfitTrim.cutAt - 3.1) < 0.1, String(sb.outfitTrim.cutAt));
+  assert.deepEqual([sb.outfitTrim.from, sb.outfitTrim.to, sb.looks.items.length, sb.outfitTrim.capped], [5, 4, 4, undefined]);
+  assert.ok(Math.abs(sb.outfitTrim.cutAt - 3.9) < 0.1, String(sb.outfitTrim.cutAt));
   const segs = db.all("SELECT * FROM segments WHERE project_id='prj_t'");
   assert.equal(segs.length, 1); assert.equal(segs[0].end, sb.outfitTrim.cutAt);
   const { probe } = await import('@lj/media');
@@ -159,7 +159,7 @@ test('FLOW-1：5 套的原片只 @ 了 3 件 → 看原视频直接裁成前 3 �
   const step = () => makeHandler(S).run(makeContext(queue, queue.get(job.id))).then(() => null, (e) => e);
   assert.ok((await step()) instanceof YieldSignal, '在等定妆照，不是等客户');
   p = S.project('prj_t');
-  assert.deepEqual(Object.values(p.look_map.items).map((x) => x.productId), ['prd_1', 'prd_2', 'prd_3']);
+  assert.deepEqual(Object.values(p.look_map.items).map((x) => x.productId || x.kind), ['plain', 'prd_1', 'prd_2', 'prd_3']);
   assert.ok(!p.settings.needLooks, '没有停下来问');
   const st = db.get("SELECT * FROM jobs WHERE type='styling'");
   assert.equal(await run(stylingHandler(S), st), null);
@@ -167,11 +167,11 @@ test('FLOW-1：5 套的原片只 @ 了 3 件 → 看原视频直接裁成前 3 �
   assert.ok(!S.project('prj_t').settings.needStyling, '出好不停');
   await step();
   p = S.project('prj_t');
-  assert.equal(p.styling.looks.length, 3); assert.ok(p.styling.confirmedAt, '直接往下做');
+  assert.equal(p.styling.looks.length, 4); assert.ok(p.styling.confirmedAt, '直接往下做');
   assert.ok(db.get("SELECT COUNT(*) n FROM jobs WHERE type='write_script'").n >= 1, '进了下一步');
   assert.equal(db.get("SELECT COUNT(*) n FROM notifications WHERE kind='action'").n, 0, '没有要客户处理的事');
   const v = await projectView(S, 'prj_t');
-  assert.deepEqual([v.looks.trim.from, v.looks.trim.to, v.looks.need, v.looks.waiting, v.styling.waiting], [5, 3, 3, false, false]);
+  assert.deepEqual([v.looks.trim.from, v.looks.trim.to, v.looks.need, v.looks.waiting, v.styling.waiting], [5, 4, 3, false, false]);
   await app.close();
 });
 
@@ -190,7 +190,7 @@ test('FLOW-2：定妆照没出来 → 自动再出一次；还不行才停；客
   await styling();
   assert.ok((await step()) instanceof YieldSignal, '第一次没出来：自动再出');
   await styling();
-  assert.equal(calls, 4, '两张各试两次');
+  assert.equal(calls, 6, '三张各试两次');
   const e = await step();
   assert.ok(e instanceof WaitSignal && e.reason === 'styling', String(e));
   queue.setWaiting(job.id, 'styling');
