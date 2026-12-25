@@ -102,11 +102,26 @@ export function textRows(text, lines = []) {
 }
 
 /**
+ * 哪一帧都没认全每一行时的退路：框的高度明显不止一行、文字中间又有标点 → 在最靠中间的标点后面断成两行；其他情况不断。
+ * 2026-12-25 线上 prj_489ae326：只看一帧认断行，那一帧没认全，两行的标题排成了一行小字。
+ */
+export function rowsByShape(text, box, aspect = 9 / 16) {
+  const s = String(text || '').trim(); const n = [...plainText(s)].length;
+  if (!box || n < 4) return null;
+  if ((box.h / box.w) / aspect < (1.3 / n) * 2.2) return null; // 只排一行时：字宽 = 框宽 / 字数，行高约 1.3 个字
+  const cut = [...s.matchAll(/[，。！？、；：,.!?;:~～\s]+/g)].map((m) => m.index + m[0].length).filter((i) => i < s.length && plainText(s.slice(0, i)) && plainText(s.slice(i)));
+  if (!cut.length) return null;
+  const off = (i) => Math.abs([...plainText(s.slice(0, i))].length - n / 2);
+  const at = cut.reduce((a, b) => (off(b) < off(a) ? b : a));
+  return [s.slice(0, at).trim(), s.slice(at).trim()];
+}
+
+/**
  * 每处文字的准确框和出现时间。readAt(秒) → OCR 字行 | null（没读成）；mapN(列表, fn) 限并发执行。
  * 从认出文字那一帧往两边找：连续 2 次读不到才算没了，边界再对半细找 3 次。
  */
 export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise.all(items.map(fn)), { minStep = 0.5, maxProbes = 12 } = {}) {
-  const out = {};
+  const out = {}; const firstBox = new Map();
   const refs = [...new Set(list.map((t) => t.refT))];
   await mapN(refs, (t) => readAt(t));
   const todo = [];
@@ -116,6 +131,7 @@ export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise
     const box = matchTextBox(t.text, lines);
     const rows = box ? textRows(t.text, lines) : null;
     out[t.id] = box ? { box, ...(rows ? { lines: rows } : {}) } : null;
+    if (box) firstBox.set(t.id, box);
     if (box && t.shotEnd - t.shotStart > 1) todo.push(t);
   }
   const gridOf = (t) => {
@@ -126,7 +142,13 @@ export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise
   await mapN([...new Set(todo.flatMap(gridOf))], (t) => readAt(t));
   await mapN(todo, async (t) => {
     const boxes = [out[t.id].box];
-    const seen = async (at) => { const l = await readAt(at); if (l === null) return null; const b = matchTextBox(t.text, l); if (b) boxes.push(b); return !!b; };
+    const seen = async (at) => {
+      const l = await readAt(at); if (l === null) return null;
+      const b = matchTextBox(t.text, l); if (!b) return false;
+      boxes.push(b);
+      if (!out[t.id].lines) { const rows = textRows(t.text, l); if (rows) out[t.id].lines = rows; } // 认出它的那一帧没认全每一行：别的帧补上
+      return true;
+    };
     const grid = gridOf(t);
     const walk = async (pts, edge) => {
       let hit = t.refT; let miss = null; let n = 0;
@@ -145,6 +167,7 @@ export async function calibrateTexts(list, readAt, mapN = (items, fn) => Promise
     const x1 = Math.max(...boxes.map((b) => b.x + b.w)), y1 = Math.max(...boxes.map((b) => b.y + b.h));
     out[t.id] = { ...out[t.id], box: { x: r4(x0), y: r4(y0), w: r4(x1 - x0), h: r4(y1 - y0) }, span: [r2(start), r2(end)] };
   });
+  for (const t of list) { const o = out[t.id]; if (o && !o.lines) { const rows = rowsByShape(t.text, firstBox.get(t.id)); if (rows) o.lines = rows; } }
   return out;
 }
 

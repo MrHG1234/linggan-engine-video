@@ -163,6 +163,9 @@ export function loadConfig(overrides = {}) {
       parallel: bool('SEGMENT_PARALLEL', true),
       segmentConcurrency: int('SEGMENT_CONCURRENCY', 3), // 同时生成几段
       outfitWhole: bool('OUTFIT_WHOLE', true), // 卡点变装整条一次生成（2026-12-18 D94）
+      // 出片后逐套核对衣服，换错的那一截自动重做一次再接回去，费用平台承担、不扣客户积分（2026-12-25 D106）；超过 outfitFixMaxSec 秒只提示、不自动做
+      outfitFix: bool('OUTFIT_FIX', true),
+      outfitFixMaxSec: float('OUTFIT_FIX_MAX_SEC', 6),
       // 商品换物整条一次生成、不分段（2026-12-23 D100）；原片超过 productWholeMaxSec 按镜头切换点切成尽量少的几大段（万相一次最长 45 秒）
       productWhole: bool('PRODUCT_WHOLE', true),
       productWholeMaxSec: Math.max(5, Math.min(45, float('PRODUCT_WHOLE_MAX_SEC', 45))),

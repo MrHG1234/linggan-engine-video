@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trimLooks, lookSpansOf } from '@lj/shared';
 import { buildAss, overlayEvents } from '@lj/media';
-import { keepsOriginalTexts, originalContract, textRows, collectTexts, styledOverlays, textsInSegment } from '../src/pipeline/texts.js';
+import { calibrateTexts, rowsByShape, keepsOriginalTexts, originalContract, textRows, collectTexts, styledOverlays, textsInSegment } from '../src/pipeline/texts.js';
 import { baseLen } from '../src/pipeline/timeline.js';
 
 const T = Date.now();
@@ -72,6 +72,18 @@ test('TITLE-2：没擦掉的、商品标签 / 价格 / 水印不放；没人说�
   assert.deepEqual(act([mk('a', { style: '字幕' })], { speaking: true }), ['delete']);
   assert.deepEqual(act([mk('a', { text: '全网第一最便宜' })]), ['delete']);
   assert.deepEqual(originalContract([]), []);
+});
+
+test('TITLE-4：认出标题那一帧没认全每一行 → 用别的帧补断行；都认不全就看框有几行高', async () => {
+  const both = [{ text: '答应我！', box: [0.38, 0.5, 0.6, 0.54] }, { text: '这个春天就这么穿', box: [0.23, 0.55, 0.77, 0.59] }];
+  const one = [{ text: '答应我！这个春天就这么穿', box: [0.22, 0.498, 0.78, 0.592] }]; // 两行认成一条
+  const item = { id: 'a', text: title.text, refT: 0.1, shotStart: 0, shotEnd: 4 };
+  const run = async (at) => (await calibrateTexts([item], async (t) => at(t))).a.lines;
+  assert.deepEqual(await run((t) => (t < 1 ? one : both)), ['答应我！', '这个春天就这么穿']);
+  assert.deepEqual(await run(() => one), ['答应我！', '这个春天就这么穿'], '哪一帧都没分行：按框的高度断');
+  assert.equal(rowsByShape(title.text, { x: 0.1, y: 0.5, w: 0.8, h: 0.045 }), null, '本来就是一行的不断');
+  assert.equal(rowsByShape('这个春天就这么穿', { x: 0.2, y: 0.5, w: 0.56, h: 0.095 }), null, '中间没有标点不乱断');
+  assert.deepEqual(rowsByShape('春天到了，答应我！这么穿', { x: 0.2, y: 0.5, w: 0.5, h: 0.1 }), ['春天到了，', '答应我！这么穿']);
 });
 
 test('TITLE-3：断行照原片；对不齐就不断行；位置和时间不被统一排版挪走', () => {

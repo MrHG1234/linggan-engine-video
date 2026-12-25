@@ -255,7 +255,7 @@ export function lookImagePlan(looks, max = MAX_LOOK_IMAGES) {
   return { used, idxOf: new Map(looks.map((x) => [Number(x.lookId), at(sameAs.get(Number(x.lookId)) ?? Number(x.lookId))])) };
 }
 
-/** 视频生成（整条一次）：返回候选需要的 { prompt, images }；定妆照按出场顺序 @图片1 起 */
+/** 视频生成（整条一次）：返回候选需要的 { prompt, images }，以及核对用的 apps（每次出场）、used（每张定妆照对应的那套）；定妆照按出场顺序 @图片1 起 */
 export async function wholeOutfitRequest(S, p, seg) {
   const sb = p.storyboard; const st = p.styling;
   if (!st?.looks?.length) throw new NonRetryableError(ERR.BAD_INPUT, '造型方案还没好');
@@ -268,7 +268,7 @@ export async function wholeOutfitRequest(S, p, seg) {
   const first = order.find((x) => Number(x.lookId) === Number(apps[0]?.lookId));
   const prompt = wholeOutfitPrompt({ scene: st.scene, opening: st.opening, apps, names, total: seg.duration, before: first?.role === '变装前' && first.kind !== 'product' });
   const images = []; for (const x of used) images.push({ url: await S.modelUrl(x.imageKey) });
-  return { prompt, images };
+  return { prompt, images, apps, used };
 }
 
 /** 制作页展示：造型方案 + 每套定妆照 */

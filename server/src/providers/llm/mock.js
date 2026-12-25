@@ -122,6 +122,8 @@ const generators = {
       looks: (meta.looks || []).map((l) => ({ lookId: l.lookId, hair: '长发披肩', makeup: '自然妆', accessories: '细项链', shoes: '小白鞋' })),
     };
   },
+  // D106：核对每套衣服——模拟环境默认都对
+  outfitCheck(meta) { return { frames: (meta.expect || []).map((look, i) => ({ frame: i + 1, look })) }; },
   // D98：原片上的字（模拟：每帧一条字幕 + 开头一个标题 + 一个标签 + 一个箭头）
   overlayLocate(meta) {
     return { frames: (meta.times || []).map((t) => ({ t, items: [

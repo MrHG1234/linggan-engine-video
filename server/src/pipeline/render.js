@@ -18,6 +18,7 @@ import { latestScript, narrationOf } from './script.js';
 import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment, keepsOriginalTexts, originalContract } from './texts.js';
 import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash } from './timeline.js';
 import { wholeOutfitRequest } from './outfit-whole.js';
+import { checkOutfits, planFix, buildFixRef, fixPrompt, spliceFix, steadyTail } from './outfit-fix.js';
 import { productSlot, wholeProductPrompt } from './product-whole.js';
 import { speechSegPlan, speechScene, speechPersonRefs, speechPrompt } from './speech-plan.js';
 import { eraseBoxesFor } from './text-plan.js';
@@ -700,14 +701,15 @@ function tailEngine(S) {
  */
 /**
  * 卡点变装整条一次生成（2026-12-18 D94）：一次提交、一个候选；提示词和参考图见 outfit-whole.wholeOutfitRequest。
- * 不交给 skill 改写（提示词就是验收过的写法），不做逐段自动检查（客户在制作页看整条，不满意点「重做」）。
+ * 不交给 skill 改写（提示词就是验收过的写法），出片后逐套核对衣服、换错的自动补一次（refineOutfit，D106），效果由客户在制作页看整条，不满意点「重做」。
  */
 /**
  * 整条一次生成（卡点变装 D94 / 商品换物 D100 共用）：提交一次 → 轮询 → 下载存好 → （可选）自动检查 → 这一段就绪。
  * build() 返回 { prompt, images, videoKey?, note, record? }：videoKey 是交给模型的参考视频（默认这一段的原片片段）；
- * check(localFile, cand) 返回检查结果，不给就不检查（卡点变装看整条效果，由客户判断）。
+ * check(localFile, cand) 返回检查结果，不给就不检查；
+ * refine({ file, base, engine, st, save }) 出片后核对并补好（卡点变装 D106），返回 { file?, qc? }，可以中途 yield 等补换的那一截。
  */
-async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, label, build, check = null, summary = '' }) {
+async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, label, build, check = null, refine = null, summary = '' }) {
   const engine = S.providers.video.get?.('happywan') || S.providers.video.primary;
   const st = ctx.getStep('whole') || { round: Math.max(-1, ...candRows(S, seg.id, quality).map((c) => c.round)) + 1, candId: null };
   const save = () => ctx.setStep('whole', st);
@@ -739,7 +741,7 @@ async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, lab
   }
   const c = candRows(S, seg.id, quality).find((x) => x.id === st.candId);
   const eng = (c.provider && S.providers.video.get(c.provider)) || engine;
-  const r = await eng.poll(c.remote_task_id);
+  const r = st.saved ? { status: 'succeeded', usage: st.usage } : await eng.poll(c.remote_task_id); // 已经存好、在等补换那一截：不再问上游
   if (r.status !== 'succeeded' && r.status !== 'failed') {
     ctx.progress(0.4, '整条视频生成中');
     ctx.yield(S.cfg.providerMode === 'mock' ? 600 : 20000, '整条视频生成中');
@@ -751,14 +753,28 @@ async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, lab
     throw new AppError(ERR.PROVIDER_ERROR, `整条生成失败：${r.error?.message || ''}`);
   }
   const base = `${S.keyPrefix(p.account_id, p.id)}/render/whole${seg.idx ? `_s${seg.idx}` : ''}_r${st.round}`;
-  const local = join(dir, `${c.id}.mp4`);
-  writeFileSync(local, await fetchBuffer(r.videoUrl));
-  await S.putFile(`${base}.mp4`, local);
+  let local = join(dir, `${c.id}.mp4`); let videoKey = `${base}.mp4`;
+  if (st.saved) await S.storage.download(videoKey, local);
+  else {
+    writeFileSync(local, await fetchBuffer(r.videoUrl));
+    await S.putFile(videoKey, local);
+    st.saved = true; st.usage = r.usage || null; save();
+  }
+  let refined = null;
+  if (refine) {
+    try { refined = await refine({ file: local, base, engine: eng, st, save }); }
+    catch (e) {
+      if (e instanceof YieldSignal || e instanceof WaitSignal) throw e;
+      ctx.warn(`每套衣服没核对完，先用这一版：${e.message}`);
+      if (st.fix?.bad?.length) refined = { qc: { score: 0.5, issues: ['有衣服没换对'], summary: '有衣服没换对' } };
+    }
+    if (refined?.file) { local = refined.file; videoKey = `${base}_fix.mp4`; await S.putFile(videoKey, local); }
+  }
   const lf = await lastFrame(local, join(dir, `${c.id}_last.jpg`));
   await S.putFile(`${base}_last.jpg`, lf);
   const th = await extractFrame(local, Math.min(5, seg.duration / 2), join(dir, `${c.id}_thumb.jpg`), { width: 360 });
   await S.putFile(`${base}_thumb.jpg`, th);
-  let qc = { score: 1, issues: [], summary };
+  let qc = refined?.qc || { score: 1, issues: [], summary };
   if (check) {
     ctx.progress(0.7, '整条视频生成好了，正在自动检查');
     try { qc = await check(local, c); }
@@ -767,7 +783,7 @@ async function renderWhole(S, ctx, p, seg, dir, { resolution, quality, fail, lab
       ctx.warn(`自动检查没完成（交给你判断）：${e.message}`); qc = { score: 0.6, issues: [], summary: '自动检查没完成，请你看一下' };
     }
   }
-  setCand(S, c.id, { status: 'succeeded', video_key: `${base}.mp4`, last_frame_key: `${base}_last.jpg`, thumb_key: `${base}_thumb.jpg`, qc, score: qc.score, request: { ...(c.request || {}), usage: r.usage || null } });
+  setCand(S, c.id, { status: 'succeeded', video_key: videoKey, last_frame_key: `${base}_last.jpg`, thumb_key: `${base}_thumb.jpg`, qc, score: qc.score, request: { ...(c.request || {}), usage: r.usage || null, ...(st.fix ? { fix: { bad: st.fix.bad, start: st.fix.plan?.start, end: st.fix.plan?.end, sec: st.fix.plan?.genSec, prompt: st.fix.prompt, state: st.fix.state } } : {}) } });
   await postprocessCandidate(S, ctx, p, seg, candRows(S, seg.id, quality).find((x) => x.id === c.id), dir);
   setSeg(S, seg.id, { status: 'preview_ready', chosen_candidate_id: c.id, approved: 1, redo: 0, error: null });
   S.emit(p.account_id, { type: 'segment', projectId: p.id, segmentId: seg.id });
@@ -785,7 +801,69 @@ function renderWholeOutfit(S, ctx, p, seg, dir, opts) {
       const videoKey = await ensureCleanClip(S, p, seg, dir);
       return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照`, videoKey, record: { refKey: videoKey } };
     },
+    refine: S.cfg.video.outfitFix === false ? null : (x) => refineOutfit(S, ctx, p, seg, dir, { ...x, resolution: opts.resolution }),
   });
+}
+
+/**
+ * 卡点变装出片后（D106）：逐套核对 → 换错的那一截单独重做一次、接回去 → 再核对；最后去掉结尾多闪的那一帧。
+ * 只重做一次，费用平台承担（12-14 定的「默认不自动重做」是不想替客户花积分，这里不扣）；补不好就用错得少的那一版，并提示客户。
+ */
+async function refineOutfit(S, ctx, p, seg, dir, { file, base, engine, st, save, resolution }) {
+  const { apps, used, images } = await wholeOutfitRequest(S, p, seg);
+  const names = used.map((x) => x.outfit); const total = seg.duration;
+  const nth = (ids) => ids.map((i) => `第 ${apps[i].lookId} 套「${names[apps[i].idx]}」`).join('、');
+  const lookFiles = []; for (const x of used) lookFiles.push(await S.localCopy(x.imageKey, dir));
+  const check = (f, tag, only = null) => checkOutfits(S, ctx, f, dir, { apps, names, lookFiles, total, only, tag });
+  let out = null; let bad = st.fix?.bad;
+  if (!bad) {
+    ctx.progress(0.7, '整条视频生成好了，正在核对每套衣服');
+    bad = await check(file, 'a');
+    st.fix = { bad, state: bad.length ? 'found' : 'ok' }; save();
+    if (!bad.length) ctx.log(`${apps.length} 套衣服都核对过，没有漏换`);
+  }
+  if (bad.length && st.fix.state === 'found') {
+    const plan = await planFix(file, { apps, bad, total, maxSec: S.cfg.video.outfitFixMaxSec });
+    if (!plan) { ctx.warn(`${nth(bad)}没换对，要重做的部分太长，不自动补`); st.fix.state = 'skipped'; save(); }
+    else {
+      const { prompt, used: pics } = fixPrompt({ parts: plan.parts, genSec: plan.genSec, looks: used });
+      const refKey = `${base}_fixref.mp4`;
+      try {
+        await S.putFile(refKey, await buildFixRef(file, plan, join(dir, 'fixref.mp4')));
+        const r = await engine.submit({ prompt, videoUrl: await S.modelUrl(refKey), images: pics.map((i) => images[i]), resolution, durationSec: plan.genSec, meta: { localVideo: S.storage.kind === 'local' ? S.storage.pathOf(refKey) : null, segmentIndex: seg.idx, durationSec: plan.genSec, slot: 0, round: st.round } });
+        Object.assign(st.fix, { state: 'running', plan, prompt, taskId: r.taskId, at: now(), errs: 0 }); save();
+        ctx.log(`${nth(bad)}没换对，只重做这一截（${plan.genSec} 秒，不扣积分）`);
+      } catch (e) { ctx.warn(`${nth(bad)}没换对，补换没提交成功：${e.message}`); st.fix.state = 'failed'; save(); }
+    }
+  }
+  // 这一步里的状态只在等结果时存：接回去以后中途断了，重来会从「等结果」再接一遍，不会重复提交
+  if (st.fix.state === 'running') {
+    const wait = () => { ctx.progress(0.8, '有衣服没换对，正在单独重做这一小截'); ctx.yield(S.cfg.providerMode === 'mock' ? 600 : 15000, '有衣服没换对，正在单独重做这一小截'); };
+    let r;
+    try { r = await engine.poll(st.fix.taskId); }
+    catch (e) { if (++st.fix.errs > 5) r = { status: 'failed', error: e }; else { save(); wait(); } }
+    if (r.status !== 'succeeded' && r.status !== 'failed') {
+      if (now() - st.fix.at < 15 * 60e3) wait();
+      r = { status: 'failed', error: new Error('等了 15 分钟还没好') };
+    }
+    if (r.status === 'failed') { ctx.warn(`补换的那一截没生成出来：${r.error?.message || ''}`); st.fix.state = 'failed'; save(); }
+    else {
+      const { plan } = st.fix;
+      S.recordCost(ctx, { provider: engine.name, model: engine.label, yuan: engine.estimateYuan(plan.genSec, resolution), usage: { seconds: plan.genSec, resolution } }, { kind: 'video', note: `补换没换对的衣服 r${st.round}`, label: '补换没换对的衣服', free: true });
+      const patch = join(dir, 'fixpatch.mp4'); writeFileSync(patch, await fetchBuffer(r.videoUrl));
+      const joined = await spliceFix(file, patch, plan, join(dir, 'fixed.mp4'));
+      let left = [];
+      try { left = await check(joined, 'b', apps.map((_, i) => i).filter((i) => i >= plan.from && i <= plan.to)); }
+      catch (e) { ctx.warn(`补换后没能再核对一遍：${e.message}`); }
+      if (left.length < bad.length) { out = joined; bad = left; }
+      st.fix.state = left.length ? 'partly' : 'fixed';
+      ctx.log(left.length ? `补换后还有没对上的：${nth(left)}` : '没换对的衣服已经补换好');
+    }
+  }
+  const tail = await steadyTail(out || file, apps.at(-1).start, total, join(dir, 'steady.mp4'));
+  if (tail) { out = tail; ctx.log('结尾多出来的一下换装去掉了'); }
+  const qc = bad.length ? { score: 0.5, issues: [`${nth(bad)}没换对`], summary: '有衣服没换对' } : { score: 1, issues: [], summary: st.fix.state === 'fixed' ? '有衣服没换对，已自动补换并核对' : '每套衣服都核对过' };
+  return { file: out, qc };
 }
 
 /**
