@@ -11,8 +11,8 @@ import { parseDouyinLink } from '../pipeline/benchmark-link.js';
 import { lookImagePlan, MAX_LOOK_IMAGES } from '../pipeline/outfit-whole.js';
 
 const bad = (msg) => new AppError(ERR.BAD_INPUT, msg);
-/** 视频类型（P1-6）：'' = 不指定（系统自己判断）；outfit = 卡点变装 / talk = 出镜口播 / product = 商品换物 */
-export const VIDEO_TYPES = ['', 'outfit', 'talk', 'product'];
+/** 视频类型（P1-6）：'' = 不指定（系统自己判断）；outfit = 卡点变装 / talk = 出镜口播 / voice = 画外旁白（人出镜但不开口）/ product = 商品换物 */
+export const VIDEO_TYPES = ['', 'outfit', 'talk', 'voice', 'product'];
 export function normalizeVideoType(raw) {
   const v = raw === undefined || raw === null ? '' : String(raw);
   if (!VIDEO_TYPES.includes(v)) throw bad('视频类型不认识，请重新选一下');

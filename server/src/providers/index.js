@@ -7,7 +7,7 @@ import { makeHappyWan } from './video/happywan.js';
 import { makeMockVideo } from './video/mock.js';
 import { makeParaformer, makeVolcAsr, makeMockAsr } from './asr/index.js';
 import { makeVolcTts, makeSeedAudioRef, makeAliyunTts, makeMockTts } from './tts/index.js';
-import { makeSeedream, makeMockImage, makeLipsync, makeVolcPortrait, makeMockPortrait, makeModeration, makeFaceDetector, makeAudioSeparation } from './misc/index.js';
+import { makeSeedream, makeMockImage, makeLipsync, makeVolcPortrait, makeMockPortrait, makeModeration, makeFaceDetector, makeAudioSeparation, makeTextEraser, makeVoiceKind } from './misc/index.js';
 import { makeStorage } from './storage/index.js';
 import { makeRedfox } from './redfox/index.js';
 import { AppError, ERR } from '@lj/shared';
@@ -48,6 +48,8 @@ export function makeProviders(cfg) {
     portrait: pick('人像库', cfg.portrait.provider, { volc: () => makeVolcPortrait(cfg), mock: () => makeMockPortrait(cfg) }),
     moderation: makeModeration(cfg),
     audioSep: makeAudioSeparation(cfg),
+    textEraser: makeTextEraser(cfg),
+    voiceKind: makeVoiceKind(cfg),
     face: makeFaceDetector(cfg, vision, visionModel),
     // 红狐数据：抖音找对标 + 无水印下载的服务端主通道（没启用时为 null，照旧走客户端）
     redfox: cfg.benchmark?.provider === 'redfox' ? makeRedfox(cfg) : null,

@@ -21,14 +21,14 @@ import { publicJob, publicInteraction, customerJob } from '../services.js';
 import { configSummary } from '../config.js';
 import { AppError, ERR, GOALS, GOAL_KEYS, INDUSTRIES, PLATFORMS, goalOf, outfitHint, splitScript, estimateSec, planTimeline, TIMING } from '@lj/shared';
 import { latestScript, narrationOf } from '../pipeline/script.js';
-import { bgmAskText, musicPlan } from '../pipeline/compose.js';
+import { bgmAskText, musicPlan, voiceParams } from '../pipeline/compose.js';
 import { parseDouyinLink, resolveDouyinShortLink } from '../pipeline/benchmark-link.js';
 import { segRow, candRows, setSeg, segVoiceHash } from '../pipeline/render.js';
 import { scrub, customerError } from '../customer-text.js';
 import { registerWorkRoutes, segmentStatus, workStatus, failedOf } from './works.js';
 import { assetTips, personTips } from '../material-tips.js';
 import { portraitRow, prepareSelfie, sceneAsset, noLooks } from '../pipeline/assets.js';
-import { customScriptOf, textModeOf, speechByModel } from '../pipeline/timeline.js';
+import { customScriptOf, textModeOf, speechByModel, voiceoverWork } from '../pipeline/timeline.js';
 import { JOB_LABELS } from '../pipeline/index.js';
 import { stylingView } from '../pipeline/outfit-whole.js';
 import { VIDEO_TYPE_LABELS } from '../pipeline/video-type.js';
@@ -1004,6 +1004,8 @@ export async function projectView(S, pid) {
   }));
   const renders = await Promise.all(db.all('SELECT * FROM renders WHERE project_id=? ORDER BY version DESC', pid).map(async (r) => ({ id: r.id, version: r.version, status: r.status, duration: r.duration, error: customerError(null, r.error), aigcId: j(r.aigc)?.ProduceID || null, bgmUsed: j(r.options, {})?.bgmUsed || null, createdAt: r.created_at, videoUrl: await u(r.video_key), downloadUrl: r.video_key ? `${await u(r.video_key)}&download=1` : null, srtUrl: r.srt_key ? `${await u(r.srt_key)}&download=1` : null, scriptUrl: r.script_key ? `${await u(r.script_key)}&download=1` : null, coverUrl: await u(r.cover_key),
     // D98 无字版（口播作品：模型生成的画面不带字，系统加字烧成成片；无字版另外给）+ 字幕花字计划（剪映工程用）
+    // D107：自动检查发现可能没换对的地方（只提醒）
+    checks: (j(r.options, {})?.checks || []).map((x) => scrub(x)).filter(Boolean),
     cleanUrl: j(r.options, {})?.cleanKey ? `/api/projects/${pid}/renders/${r.id}/clean.mp4` : null, hasPlan: !!j(r.options, {})?.planKey })));
   const productAssets = await Promise.all((p.product?.assetIds || []).map(async (id) => { try { const a = S.asset(id, p.account_id); return { id, url: await u(a.storage_key), name: a.name, angle: a.meta?.angle }; } catch { return null; } }));
   const jobs = db.all("SELECT * FROM jobs WHERE project_id=? AND (status IN ('queued','running','waiting') OR (finished_at>? )) ORDER BY created_at DESC LIMIT 40", pid, now() - 3600e3).map((x) => ({ ...customerJob(x), label: JOB_LABELS[x.type] }));
@@ -1025,9 +1027,10 @@ export async function projectView(S, pid) {
     sceneRef: await (async () => { const a = sceneAsset(S, p); return a ? { assetId: a.assetId, name: a.name, url: await u(a.key), source: p.settings.sceneRef?.source || null } : null; })(),
     lookbook: p.lookbook?.key ? { status: p.lookbook.status, version: p.lookbook.version, hasProduct: p.lookbook.hasProduct, url: await u(p.lookbook.key) } : p.lookbook ? { status: p.lookbook.status } : null,
     segments, script: sc ? { id: sc.id, version: sc.version, lines: sc.lines.map((l, i) => ({ ...l, pendingVoice: !!(l.text && !sc.voice?.lines?.some((v) => v.index === i && v.hash === voiceHashOf(l.text, sc.voice))) })), title: sc.title, hashtags: sc.hashtags, fogg: sc.fogg, checks: { problems: (sc.checks?.problems || []).map((x) => ({ ...x, text: scrub(x.text) })), note: sc.checks?.note }, voiceStale: sc.lines.some((l, i) => l.text && !sc.voice?.lines?.some((v) => v.index === i && v.hash === voiceHashOf(l.text, sc.voice))), voice: sc.voice ? { voiceId: sc.voice.voiceId, speed: sc.voice.speed, at: sc.voice.at, lines: await Promise.all(sc.voice.lines.map(async (v) => ({ index: v.index, start: v.start, duration: v.duration, hash: v.hash, url: await u(v.key) }))) } : null } : null,
-    voiceName: (() => { const v = p.settings.voiceId || S.providers.tts.voices?.[0]?.id; if (String(v).startsWith('clone:')) return `${db.get('SELECT name FROM portraits WHERE id=?', v.slice(6))?.name || ''}的声音`; if (String(v).startsWith('talk:')) { const n = db.get('SELECT name FROM portraits WHERE id=?', v.slice(5))?.name || ''; return `${n}的声音${/说话视频/.test(n) ? '' : '（说话视频）'}`; } return (S.providers.tts.voices || []).find((x) => x.id === v)?.name || ''; })(), voiceSpeed: p.settings.voiceSpeed || 1,
+    voiceName: (() => { const v = voiceParams(S, p).voiceId; if (String(v).startsWith('clone:')) return `${db.get('SELECT name FROM portraits WHERE id=?', v.slice(6))?.name || ''}的声音`; if (String(v).startsWith('talk:')) { const n = db.get('SELECT name FROM portraits WHERE id=?', v.slice(5))?.name || ''; return `${n}的声音${/说话视频/.test(n) ? '' : '（说话视频）'}`; } return (S.providers.tts.voices || []).find((x) => x.id === v)?.name || ''; })(), voiceSpeed: p.settings.voiceSpeed || 1,
     // 口播作品人物自己开口说（不对口型）：配音块上的标签跟着变
     speechByModel: speechByModel(S, p),
+    voiceover: voiceoverWork(S, p),
     // D85：音乐现在是什么情况（制作页据此显示「要你选一下」和选项）
     music: (() => {
       const plan = musicPlan(p);

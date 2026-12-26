@@ -338,7 +338,7 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
 
     // —— 模型调用（统一记成本、统一 meta 传给 mock）——
     // free：平台承担（只记成本、不扣客户积分，也不做余额预留），用在确认页这类「还没开始花钱」的环节
-    async llm(ctx, promptId, params, { model, json = true, meta = {}, images = [], vision = false, temperature, label, free = false } = {}) {
+    async llm(ctx, promptId, params, { model, json = true, meta = {}, images = [], vision = false, temperature, maxTokens, label, free = false } = {}) {
       const p = PROMPTS[promptId];
       // 2026-12-22：并发调用改为「预检 + 在途预留」，结束（成功记成本或失败）一律释放，避免同时通过预检后一起扣穿余额/单条上限
       let res = null;
@@ -347,7 +347,7 @@ export function makeServices({ cfg, db, queue, billing, bridge, providers }) {
         const built = p ? p.build(params) : params;
         const prov = vision ? providers.vision : providers.llm;
         const m = model || (vision ? providers.visionModel : cfg.llm.models.analysis);
-        const r = await prov.chat({ task: promptId, system: built.system, user: params.__user || built.user || '', images, json, model: m, meta: { ...params, ...meta }, temperature });
+        const r = await prov.chat({ task: promptId, system: built.system, user: params.__user || built.user || '', images, json, model: m, meta: { ...params, ...meta }, temperature, maxTokens });
         S.recordCost(ctx, r.cost, { kind: vision ? 'vision' : 'text', note: p?.title || promptId, label: label || p?.customerLabel, reservation: res, free });
         return json ? r.data : r.text;
       } finally {

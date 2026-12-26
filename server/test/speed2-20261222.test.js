@@ -96,14 +96,14 @@ test('SPEED2-3 recordOverlays：视觉 visionJob 与 OCR 在同一个 Promise.al
   assert.ok(visionAt > 0 && bothAt > 0 && mergeAt > 0, '三段结构都在');
   assert.ok(visionAt < bothAt, 'visionJob 先起头');
   assert.ok(bothAt < mergeAt, 'frameLines 合并在 Promise.all 之后（两路都回来才合）');
-  assert.match(src, /lines\.push\(\.\.\.frameLines\(fr\.t, gotOcr\[i\] \|\| \[\], vis\.get\(fr\.t\) \|\| \[\]\)\)/, '按 frames 顺序逐帧合并 OCR 与视觉结果');
+  assert.match(src, /lines\.push\(\.\.\.frameLines\(fr\.t, gotOcr\[i\] \|\| \[\], vis\.get\(fr\.t\) \|\| null, nearItems\(fr\.t\)\)\)/, '按 frames 顺序逐帧合并 OCR 与视觉结果');
 });
 
 test('SPEED2-4 analyze.js：overlaysJob / 三路并发 / mapLimit 切段的结构断言', async () => {
   const src = readFileSync(join(process.cwd(), 'server', 'src', 'pipeline', 'analyze.js'), 'utf8');
 
   // ① overlaysJob 在 ASR 后、逐镜头看图之前起头；结果在 semantic 切段之后才收
-  const overlaysStart = src.indexOf("overlaysJob = onceStep(ctx, 'overlays'");
+  const overlaysStart = src.indexOf("const startOverlays = () => onceStep(ctx, 'overlays'");
   const shotsAt = src.indexOf('const shots = await mapLimit');
   const semanticAt = src.indexOf("ctx.step('semantic'");
   const overlaysAwait = src.indexOf('await overlaysJob');

@@ -187,7 +187,7 @@ test('SPEECH-12：Seedream 不认 sequential_image_generation（400）→ 去掉
 test('SPEECH-13：口播模板默认原样提交（不交给 skill 改写）；同时在跑的段有上限', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../src/pipeline/render.js', import.meta.url), 'utf8');
-  assert.match(src, /speechArg && !S\.cfg\.videoPrompt\?\.optimizeSpeech\s*\n\s*\? \{ prompt: draft, opt: \{ skipped: 'speech-template' \} \}/);
+  assert.match(src, /\(speechArg \|\| \(spReq && mute\)\) && !S\.cfg\.videoPrompt\?\.optimizeSpeech\s*\n\s*\? \{ prompt: draft, opt: \{ skipped: 'speech-template' \} \}/);
   const i = src.indexOf("COUNT(DISTINCT segment_id) n FROM candidates WHERE project_id=? AND status='running'");
   const j = src.indexOf('const r = await engine.submit({ prompt, videoUrl, images, audios');
   assert.ok(i > 0 && i < j, '提交前先数同时在跑的段');

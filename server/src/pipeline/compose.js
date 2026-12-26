@@ -8,13 +8,14 @@ import { NonRetryableError } from '../queue/index.js';
 import { talkRefOf } from './assets.js';
 import { probe, cutSegment, fitClip, joinClips, buildAudioTrack, muxFinal, buildAss, buildSrt, splitCue, findCjkFont, fontFamilyOf, synthAmbientBgm, morphJoin, ffmpeg } from '@lj/media';
 import { latestScript } from './script.js';
-import { applyVoiceTimeline, outLenOf, textModeOf, speechByModel } from './timeline.js';
+import { applyVoiceTimeline, dissolveSeams, outLenOf, textModeOf, speechByModel, voiceoverWork } from './timeline.js';
+import { voiceoverOf } from './video-type.js';
 import { styledOverlays, styledSubtitle } from './texts.js';
 import { segRow, speechOfSegment } from './render.js';
 import { narrationOf } from './script.js';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ERR as ERR2, splitSubtitles } from '@lj/shared';
+import { ERR as ERR2, captionLines, bareText } from '@lj/shared';
 import { buildTextPlan, burnPlan } from './text-plan.js';
 import { mapLimit } from './parallel.js';
 
@@ -26,9 +27,14 @@ const hash = (s) => createHash('sha1').update(s).digest('hex').slice(0, 10);
 /** 一句配音的指纹（文字 + 用哪个声音 + 语速）；voiceHandler 和 finalize 用同一套规则 */
 export const voiceLineHash = (text, voiceId, speed) => hash(`${text}|${voiceId}|${speed}`);
 
+/** 没选声音时用哪个：有性别就挑第一个同性别的，没有就是列表第一个 */
+export const defaultVoiceId = (voices = [], gender = '') => ((gender && voices.find((v) => String(v.name).includes(gender))) || voices[0])?.id;
+
 /** 当前作品用的声音和语速（和 voiceHandler 完全一致） */
 export function voiceParams(S, p) {
-  return { voiceId: p?.settings?.voiceId || (S.providers.tts.voices?.[0]?.id), speed: p?.settings?.voiceSpeed || 1.0 };
+  // 客户没选声音：画外旁白按原片旁白的性别配（原来一律默认女声）；原片念得慢的也慢一点（D107）
+  const vo = !!p?.storyboard && voiceoverWork(S, p);
+  return { voiceId: p?.settings?.voiceId || defaultVoiceId(S.providers.tts.voices, vo ? p.storyboard.narration?.gender : ''), speed: p?.settings?.voiceSpeed || (vo && p.storyboard.narration?.charsPerSec > 0 && p.storyboard.narration.charsPerSec < 3.2 ? 0.88 : 1.0) };
 }
 
 /** 哪些句子的配音已经和当前文字对不上（空文字的句子不算）→ 返回句子下标 */
@@ -152,7 +158,7 @@ export function pickBgm({ opts = {}, src = {}, hasSpeech = true, modelAudio = fa
  */
 export function musicPlan(p, opts = {}) {
   if (!p?.storyboard?.source) return null;
-  return pickBgm({ opts: { bgm: p.settings?.bgm || { mode: 'original' }, ...opts }, src: p.storyboard.source, hasSpeech: narrationOf(p.storyboard).present, modelAudio: !!p.storyboard?.timeline?.custom && p.settings?.speechMode !== 'tts' });
+  return pickBgm({ opts: { bgm: p.settings?.bgm || { mode: 'original' }, ...opts }, src: p.storyboard.source, hasSpeech: narrationOf(p.storyboard).present, modelAudio: !!p.storyboard?.timeline?.custom && p.settings?.speechMode !== 'tts' && !voiceoverOf(p.storyboard, p.settings) });
 }
 
 /** 「原片音乐用不了」的原因 → 给客户看的一句话 */
@@ -204,7 +210,9 @@ export function composeHandler(S) {
       const version = (S.db.get('SELECT MAX(version) v FROM renders WHERE project_id=?', p.id)?.v || 0) + 1;
       const rid = newId('rnd');
       // M10：实际用哪种音乐（original / ambient / upload / none）记进 renders.options.bgmUsed，成片页按实际显示
-      const speechMode = speechByModel(S, p);
+      // 画外旁白（D107）：声音是系统配音 + 原片音乐，时间轴照原片；只有画面和字的做法跟口播作品一样
+      const vo = voiceoverWork(S, p);
+      const speechMode = speechByModel(S, p) && !vo;
       const plan = pickBgm({ opts, src, hasSpeech: narrationOf(p.storyboard).present, modelAudio: speechMode });
       // D85：原片音乐用不了时不悄悄换，停下来让客户选（接口 /finalize 会先拦一次，这里兜底）
       if (plan.kind === 'ask') throw new NonRetryableError(ERR.BAD_INPUT, bgmAskText(plan));
@@ -215,7 +223,9 @@ export function composeHandler(S) {
         //    同一个镜头被切成两段的接缝加短交叉淡化（原片本来就是硬切的地方保持硬切）
         const cc = S.cfg.compose || {};
         // 口播作品：每段按自己生成出来的长度拼（人物说话的声音在片子里，不能变速），硬切、不交叉淡化
-        const seams = speechMode ? [] : composeSeams(segs, cc.seamFade ?? 0.2);
+        const fades = vo ? dissolveSeams(p.storyboard, segs) : [];
+        const seams = speechMode ? [] : composeSeams(segs, cc.seamFade ?? 0.2).map((x, i) => fades[i] || x);
+        if (fades.some((x) => x > 0)) ctx.log(`原片 ${fades.filter((x) => x > 0).length} 处叠化转场照样做了`);
         const clips = [];
         const clipAudio = []; // 口播作品：每段自带的声音 + 它在成片里的起点
         const place = []; // 口播作品：每段在成片里的位置（有没有声音都记，字幕花字计划用）
@@ -242,7 +252,7 @@ export function composeHandler(S) {
             const d = (await probe(r.out)).duration;
             if (info.hasAudio) clipAudio.push({ file: local, start: cursor, duration: d, seg: s });
             else ctx.warn(`第 ${s.idx + 1} 段视频里没有声音`);
-            place.push({ seg: s, start: cursor, duration: d, file: info.hasAudio ? local : null });
+            place.push({ seg: s, start: cursor, duration: d, file: info.hasAudio ? local : null, words: j(c.qc, {})?.speech?.words || null });
             cursor += d;
             clips.push(r.out);
             continue;
@@ -260,6 +270,8 @@ export function composeHandler(S) {
             interp = 'none';
             ctx.log(`${s.kind === 'tail' ? `第 ${s.idx + 1} 段片尾续拍` : '整条视频'}原样出片：${fps} 帧，不插帧、不变速`);
           }
+          // 旁白作品：按模型自己的帧率出片，不插帧（插帧会一顿一顿，同 D96）
+          if (vo) { wholeFps = wholeFps || Math.round((await probe(local)).fps || 24); fps = wholeFps; interp = 'none'; place.push({ seg: s, start: cursor, duration: s.duration, file: null, words: null }); cursor += s.duration; }
           const i = segs.indexOf(s);
           const target = s.duration + (seams[i - 1] || 0) / 2 + (seams[i] || 0) / 2;
           const r = await fitClip(local, join(dir, `n_${s.idx}.mp4`), { width: W, height: H, fps, duration: target, interp, maxStretch: wholeTake ? 0 : cc.maxStretch ?? 0.15 });
@@ -306,7 +318,8 @@ export function composeHandler(S) {
         else if (plan.kind === 'ambient') bgm = await synthAmbientBgm(join(dir, 'bgm.m4a'), { duration: Math.ceil(total) + 2, bpm });
         const audio = speechMode
           ? await buildAudioTrack({ lines: clipAudio.map((x) => ({ file: x.file, start: x.start })), duration: total, bgm, bgmVolume: 0.12, out: join(dir, 'audio.m4a') })
-          : await buildAudioTrack({ lines: voiceLines, duration: total, bgm, bgmVolume: voiceLines.length ? 0.16 : 0.35, out: join(dir, 'audio.m4a') });
+          : await buildAudioTrack({ lines: voiceLines, duration: total, bgm, bgmVolume: vo ? 0.28 : voiceLines.length ? 0.16 : 0.35, // 旁白类的片子音乐本来就占一半，压太低就没气氛了
+            out: join(dir, 'audio.m4a') });
 
         // 3. 字幕（按实际配音时长）
         const cues = [];
@@ -331,7 +344,7 @@ export function composeHandler(S) {
         const anchor = p.storyboard.styleAnchor || p.storyboard.analysis?.styleAnchor;
         // 字幕和花字交给视频模型画的作品（textMode=model）：画面里已经有字，这里字幕、花字都不叠
         const tmode = textModeOf(S, p);
-        const planText = tmode === 'plan' && speechMode;
+        const planText = tmode === 'plan' && (speechMode || vo);
         const modelText = tmode === 'model' || planText; // 无字版：老的叠字逻辑不用（字由下面的字幕花字计划加）
         const overlays = !modelText ? styledOverlays(contract, anchor) : [];
         const sub = styledSubtitle(anchor, contract);
@@ -345,12 +358,16 @@ export function composeHandler(S) {
         const base = `${S.keyPrefix(p.account_id, p.id)}/exports/v${version}`;
         let srtText = srt;
         let extra = {};
+        const checks = composeChecks(S, segs.map((s) => ({ idx: s.idx, qc: j(S.db.get('SELECT qc FROM candidates WHERE id=?', cidOf(s))?.qc, null) })));
+        // 客户给了产品，但原片从头到尾没展示过产品：新片照原片走，不会出现产品，要说清楚
+        const own = segs.filter((s) => s.kind !== 'tail');
+        if (p.product?.name && own.length && own.every((s) => S.project(p.id).storyboard?.speechSeg?.[s.id]?.productShown === false)) checks.push(`原片画面里没有展示产品，成片照原片做，所以画面里也没有出现「${p.product.name}」`);
         if (planText) {
           // D98 无字版 + 系统加字：先出无字版，再按「字幕花字计划」把字、标签、箭头、彩带烧进去当成片；计划另存一份（剪映工程用同一份）
           ctx.progress(0.78, '按原片的样式加字幕和花字');
           const clean = join(dir, 'clean.mp4');
           await muxFinal({ video, audio, ass: null, fontsDir: null, labelText: null, fontFile: font, metadataArgs: aigcFfmpegArgs(aigc), out: clean });
-          const textPlan = await composeTextPlan(S, ctx, p, { video, segs, place, total, dir, W, H });
+          const textPlan = await composeTextPlan(S, ctx, p, { video, segs, place, total, dir, W, H, voice: vo ? voiceLines.map((v) => ({ ...v, text: sc.lines.find((l) => l.index === v.index)?.text ?? sc.lines[v.index]?.text ?? '' })) : null });
           const burned = join(dir, 'video_text.mp4');
           await burnPlan({ video, plan: textPlan, out: burned, dir, fontsDir: font ? dirname(font) : null, assets: { arrow: join(FX_DIR, 'arrow.png'), confetti: join(FX_DIR, 'confetti.mov') } });
           await muxFinal({ video: burned, audio, ass: null, fontsDir: null, labelText: null, fontFile: font, metadataArgs: aigcFfmpegArgs(aigc), out });
@@ -359,13 +376,18 @@ export function composeHandler(S) {
           const subs = textPlan.items.filter((x) => x.type === 'subtitle');
           if (subs.length) srtText = buildSrt(subs.map((x) => ({ text: x.text, start: x.start, end: x.end })));
           extra = { cleanKey: `${base}/无字版.mp4`, planKey: `${base}/字幕花字计划.json` };
+          // 字幕和口播稿对一遍：少了两成以上的字就提醒（正常只会差开头那句由标题显示的「哈喽」）
+          const wantChars = segs.reduce((a, s) => { try { return a + bareText(speechOfSegment(S, p, s).text).length; } catch (_) { return a; } }, 0);
+          const gotChars = subs.reduce((a, x) => a + bareText(x.text).length, 0);
+          if (opts.subtitles !== false && subs.length && gotChars < wantChars * 0.8) checks.push('字幕比口播少了几句');
           ctx.log(`成片按原片样式加了 ${subs.length} 条字幕、${textPlan.items.filter((x) => ['title', 'huazi'].includes(x.type)).length} 条标题花字、${textPlan.items.filter((x) => x.type === 'label').length} 个产品标签、${textPlan.items.filter((x) => x.type === 'arrow').length} 个箭头${textPlan.items.some((x) => x.type === 'effect') ? '、彩带' : ''}；无字版另存一份`);
         } else {
           await muxFinal({ video, audio, ass: (opts.subtitles && !modelText && cues.length) || overlays.length ? ass : null, fontsDir: font ? dirname(font) : null, labelText: null, fontFile: font, metadataArgs: aigcFfmpegArgs(aigc), out });
         }
         await S.putFile(`${base}/成片.mp4`, out);
         await S.putBuffer(`${base}/字幕.srt`, Buffer.from(srtText));
-        if (extra.cleanKey) S.db.run('UPDATE renders SET options=? WHERE id=?', { ...(S.db.get('SELECT options FROM renders WHERE id=?', rid)?.options ? j(S.db.get('SELECT options FROM renders WHERE id=?', rid).options, {}) : {}), ...extra }, rid);
+        if (checks.length) { extra.checks = checks; ctx.warn(`成片里可能有没换对的地方：${checks.join('；')}`); }
+        if (Object.keys(extra).length) S.db.run('UPDATE renders SET options=? WHERE id=?', { ...(S.db.get('SELECT options FROM renders WHERE id=?', rid)?.options ? j(S.db.get('SELECT options FROM renders WHERE id=?', rid).options, {}) : {}), ...extra }, rid);
         const scriptTxt = [`标题：${sc?.title || ''}`, `话题：${(sc?.hashtags || []).join(' ')}`, '', ...(sc?.lines || []).filter((l) => l.text).map((l) => `[${l.start.toFixed(1)}s] ${l.text}`), '', '发布提示：请在抖音发布页「高级设置」里勾选「内容由 AI 生成」声明。'].join('\n');
         await S.putBuffer(`${base}/口播稿.txt`, Buffer.from(scriptTxt));
         const { extractFrame } = await import('@lj/media');
@@ -373,7 +395,7 @@ export function composeHandler(S) {
         S.db.run('UPDATE renders SET status=?, video_key=?, srt_key=?, script_key=?, cover_key=?, duration=?, aigc=?, updated_at=? WHERE id=?', 'succeeded', `${base}/成片.mp4`, `${base}/字幕.srt`, `${base}/口播稿.txt`, `${base}/封面.jpg`, total, aigc, now(), rid);
         const keepDays = S.cfg.retentionDays || 15;
         S.updateProject(p.id, { stage: 'export', state: 'done', finished_at: now(), expires_at: now() + keepDays * 86400e3, reminded_at: null });
-        S.notify(p.account_id, { projectId: p.id, kind: 'done', title: `成片 v${version} 已就绪`, body: `时长 ${total.toFixed(1)} 秒，可以预览、下载，自己去抖音发布。` });
+        S.notify(p.account_id, { projectId: p.id, kind: 'done', title: `成片 v${version} 已就绪`, body: checks.length ? `时长 ${total.toFixed(1)} 秒。自动检查发现可能没换好的地方：${checks[0]}，发布前先看一眼。` : `时长 ${total.toFixed(1)} 秒，可以预览、下载，自己去抖音发布。` });
         // 成片完成：客户端自动存到本地文件夹
         S.queue.enqueue({ type: 'save_local', accountId: p.account_id, projectId: p.id, payload: { renderId: rid }, idempotencyKey: `save:${rid}`, maxAttempts: 5 });
         ctx.progress(1, '成片已就绪');
@@ -387,26 +409,44 @@ export function composeHandler(S) {
 }
 
 /**
+ * 每段自动检查里「没换对」的地方汇总成给客户看的几句话（D107：没换对的不当成好片交出去；只提醒，不自动重做）。
+ * 只收明确没换对的几类和口播说错；分数低但说不清哪里不对的不列。
+ */
+const CHECK_TYPES = new Set(['smear', 'extra', 'mouth', 'scene', 'person', 'speech', 'mask_bar']);
+export function composeChecks(S, list) {
+  const out = [];
+  for (const { idx, qc } of list) {
+    const items = (Array.isArray(qc?.issues) ? qc.issues : []).filter((x) => x && typeof x === 'object' && x.severity === 'high' && CHECK_TYPES.has(x.type)).map((x) => String(x.issue || '').trim().replace(/[。；\s]+$/, '')).filter(Boolean);
+    for (const t of [...new Set(items)].slice(0, 3)) out.push(`${list.length > 1 ? `第 ${idx + 1} 段：` : ''}${t.length > 70 ? `${t.slice(0, 69)}…` : t}`);
+  }
+  return out.slice(0, 8);
+}
+
+/**
  * 字幕花字计划（D98）：每段（原片 from~to → 成片 newStart~+newDur）带上这一段的字幕规划和它自己的声音（按停顿分字幕时间）；
  * 片尾续拍没有规划，按标点把它要说的话拆成字幕；箭头对准新片里的产品；标签小图标用产品图。
  */
-export async function composeTextPlan(S, ctx, p, { video, segs, place = [], total, dir, W, H }) {
+export async function composeTextPlan(S, ctx, p, { video, segs, place = [], total, dir, W, H, voice = null }) {
   const sbAll = S.project(p.id).storyboard || {};
   const info = [];
   for (const s of segs) {
     const ca = place.find((x) => x.seg === s || x.seg?.id === s.id);
     if (!ca) continue;
     let plan = sbAll.speechSeg?.[s.id] || null;
+    if (voice) { info.push({ from: Number(s.start), to: Number(s.end), newStart: ca.start, newDur: ca.duration, plan: { ...(plan || {}), subs: [] }, audio: null, text: '', words: null }); continue; }
     if (!plan?.subs?.length) {
       let text = '';
       try { text = speechOfSegment(S, p, s).text || ''; } catch (_) {}
-      const n = Math.max(1, Math.ceil([...text.replace(/[，。！？、,.!?；;：:\s]/g, '')].length / 12));
-      plan = { ...(plan || {}), subs: text ? splitSubtitles(text, n) : [] };
+      plan = { ...(plan || {}), subs: text ? captionLines(text).map((t) => ({ text: t, highlight: '' })) : [] };
     }
-    info.push({ from: Number(s.start), to: Number(s.end), newStart: ca.start, newDur: ca.duration, plan, audio: ca.file || null });
+    let text = '';
+    try { text = speechOfSegment(S, p, s).text || ''; } catch (_) {}
+    info.push({ from: Number(s.start), to: Number(s.end), newStart: ca.start, newDur: ca.duration, plan, audio: ca.file || null, text, words: ca.words || null });
   }
+  // 画外旁白：一句话会跨好几个镜头，字幕不按画面分段，按每句配音自己的时间出（capsOnly：只排字幕，不参与画面时间换算）
+  for (const v of voice || []) if (String(v.text).trim()) info.push({ capsOnly: true, from: v.start, to: v.start + v.duration, newStart: v.start, newDur: v.duration, plan: { subs: captionLines(v.text).map((t) => ({ text: t, highlight: '' })) }, audio: v.file, text: v.text, words: null });
   const tracks = sbAll.overlays?.tracks || [];
-  ctx.log(`字幕花字计划：${info.length} 段、原片记下的字和贴纸 ${tracks.length} 处`);
+  ctx.log(`字幕花字计划：${segs.length} 段、原片记下的字和贴纸 ${tracks.length} 处`);
   // 标签小图标：产品第一张图裁成方块
   let iconFile = null;
   try {

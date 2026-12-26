@@ -9,7 +9,7 @@ import { patchBenchmarkItem } from './fetch-source.js';
 import { mapLimit } from './parallel.js';
 
 /** 看原视频的规则（提示词 / 识别逻辑 / 步骤输出的格式）改了就 +1：旧结果不再复用，避免把以前认错的一直带下去 */
-export const READ_VERSION = 2; // 2：标题断行改过（2026-12-25），以前看过的重看一遍
+export const READ_VERSION = 3; // 2：标题断行改过（2026-12-25）；3：画中画里的字不再当花字（D107）——以前看过的重看一遍
 
 const bad = (o) => o == null || !!o.error;
 /** 从上一条的步骤结果里挑能直接用的。type = 这一条的视频类型（看穿搭的口径跟类型走，类型不同就重看） */

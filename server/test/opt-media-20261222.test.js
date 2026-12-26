@@ -39,7 +39,7 @@ test('OPT-A1 recordOverlays：每帧图只 toDataUrl 一次，OCR 重试复用�
   // 原有并发 / 合并 / 重抛语义
   assert.match(body, /const visionJob = mapLimit\(batches, visLimit,/, '视觉按批限并发');
   assert.match(body, /const \[, gotOcr\] = await Promise\.all\(\[visionJob, mapLimit\(frames, visLimit \* 2, ocrOne\)\]\)/, '两路仍同时跑、一起等');
-  assert.match(body, /lines\.push\(\.\.\.frameLines\(fr\.t, gotOcr\[i\] \|\| \[\], vis\.get\(fr\.t\) \|\| \[\]\)\)/, '合并顺序不变');
+  assert.match(body, /lines\.push\(\.\.\.frameLines\(fr\.t, gotOcr\[i\] \|\| \[\], vis\.get\(fr\.t\) \|\| null, nearItems\(fr\.t\)\)\)/, '合并顺序不变');
   assert.equal((body.match(/ERR\.CREDIT_CAP \|\| e\?\.code === ERR\.CANCELLED\) throw e/g) || []).length, 2, 'vision 与 OCR 的 CREDIT_CAP / CANCELLED 重抛都在');
   assert.match(body, /if \(aborted\?\.\(\)\) throw new AppError\(ERR\.CANCELLED/, '取消回调：下一批看图 / 下一帧 OCR 前检查，取消错误照常抛');
   assert.ok(body.indexOf('const frameUrls = new Map()') < body.indexOf('const visionJob = mapLimit(batches'), '缓存在两路起头之前就位');

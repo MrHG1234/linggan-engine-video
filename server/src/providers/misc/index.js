@@ -1,7 +1,7 @@
 // 图像（定妆图）、对口型、人像库、审核、人脸检测。
 import { httpJson, needKey, fetchBuffer } from '../http.js';
 import { makeVolcOpenApi } from './volc-openapi.js';
-import { AppError, ERR, findTaboo } from '@lj/shared';
+import { AppError, ERR, findTaboo, parseJson } from '@lj/shared';
 import { composeImages } from '@lj/media';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -60,9 +60,13 @@ async function runMediakitJob({ cfg, fetchImpl, path, body, extract, label, poll
   const taskId = first?.task_id || first?.id;
   if (!taskId) throw new AppError(ERR.PROVIDER_ERROR, `${label}没有返回任务编号`);
   const deadline = Date.now() + timeoutMs;
+  let miss = 0;
   while (Date.now() < deadline) {
     await sleep(pollMs);
-    const r = unwrapMk(await httpJson(`${base}/api/v1/tasks/${encodeURIComponent(taskId)}`, { method: 'GET', headers, fetchImpl, label, timeoutMs: 60e3 }));
+    let r;
+    // 查进度时网络抖一下不算失败（任务还在那边跑着），连着 6 次都查不到才算
+    try { r = unwrapMk(await httpJson(`${base}/api/v1/tasks/${encodeURIComponent(taskId)}`, { method: 'GET', headers, fetchImpl, label, timeoutMs: 60e3 })); miss = 0; }
+    catch (e) { if (++miss >= 6) throw e; continue; }
     const st = String(r?.status || '').toLowerCase();
     if (MK_FAIL.has(st)) throw new AppError(ERR.PROVIDER_ERROR, `${label}失败：${failMsg(r)}`);
     if (MK_DONE.has(st)) {
@@ -72,6 +76,65 @@ async function runMediakitJob({ cfg, fetchImpl, path, body, extract, label, poll
     }
   }
   throw new AppError(ERR.PROVIDER_ERROR, `${label}超时（${Math.round(timeoutMs / 1000)} 秒）`);
+}
+
+// —— 擦掉参考视频里的字（2026-12-25，D107）——
+/**
+ * 火山「字幕擦除精细化版」：只擦字、把字后面的画面补回来（原来的 ffmpeg delogo 会留一条糊带，视频模型会照着把糊带画出来）。
+ * erase({ url, boxes:[{x,y,w,h}] 0~1 | segments:[{start,end,boxes}], out, durationSec }) → { file, cost }；没启用时 enabled=false，由调用方退回 delogo。
+ */
+export function makeTextEraser(cfg, { fetchImpl = fetch, pollMs = 5000, timeoutMs = 25 * 60e3, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const conf = cfg.textErase || {};
+  if (conf.provider !== 'volc-mediakit') return { name: conf.provider || 'local', enabled: false, reason: '用本地擦字', pricePerMin: 0 };
+  if (!cfg.mediakit?.apiKey) return { name: 'volc-mediakit', enabled: false, reason: '未配置 MEDIAKIT_API_KEY', pricePerMin: 0 };
+  const pricePerMin = conf.pricePerMin ?? 1;
+  const c4 = (x) => Math.round(Math.max(0, Math.min(1, Number(x) || 0)) * 10000) / 10000;
+  return {
+    name: 'volc-mediakit', enabled: true, pricePerMin,
+    async erase({ url, boxes = [], segments = null, out, durationSec = 0 }) {
+      const locOf = (list) => (list || []).slice(0, 20).map((b) => ({ top_left_x: c4(b.x), top_left_y: c4(b.y), bottom_right_x: c4(b.x + b.w), bottom_right_y: c4(b.y + b.h) })).filter((b) => b.bottom_right_x > b.top_left_x && b.bottom_right_y > b.top_left_y);
+      const loc = locOf(boxes);
+      const timed = (segments || []).map((s) => ({ start_time: s.start, end_time: s.end, erase_ratio_location: locOf(s.boxes) })).filter((s) => s.erase_ratio_location.length);
+      const { url: got } = await runMediakitJob({
+        cfg, fetchImpl, path: '/api/v1/tools/erase-video-subtitle-pro', label: '擦掉原片的字', pollMs, timeoutMs, sleep,
+        body: { video_url: url, mode: 'Text', ...(timed.length ? { time_segment_filter: { mode: 'selected', segments: timed } } : loc.length ? { erase_ratio_location: loc } : {}), output_encode_mode: 'Quality', output_format: 'mp4' },
+        extract: (r) => r?.video_url || r?.result?.video_url || '',
+      });
+      writeFileSync(out, await fetchBuffer(got, { fetchImpl }));
+      return { file: out, cost: { provider: 'volc-mediakit', model: 'erase-video-subtitle-pro', yuan: (Math.max(0, Number(durationSec) || 0) / 60) * pricePerMin } };
+    },
+  };
+}
+
+// —— 听声音：是在说话还是在唱歌（2026-12-25，D107）——
+export const VOICE_KIND_PROMPT = '只听声音，不要猜画面。判断这段音频里的人声属于哪一种：speech=有人在说话、念白、朗诵或旁白（哪怕配着音乐、念的是诗词文案，只要没有按旋律唱）；song=人声是按旋律唱出来的歌（包括说唱）；none=没有清楚的人声，只有音乐或音效。同时有说话和背景歌曲时，以清楚的说话声为准，算 speech。再听说话的人是男是女（两个人以上、听不出来填空）。只输出 JSON：{"voice":"speech|song|none","gender":"男|女|","confidence":0.0,"reason":"20 字以内"}';
+/** judge({ file }) → { voice, confidence, reason, cost }；没启用 enabled=false（退回按文字判断） */
+export function makeVoiceKind(cfg, { fetchImpl = fetch } = {}) {
+  const conf = cfg.voiceKind || {};
+  if (conf.provider !== 'qwen-omni' || !cfg.llm?.apiKey) return { name: conf.provider || 'none', enabled: false };
+  return {
+    name: 'qwen-omni', enabled: true,
+    async judge({ file }) {
+      const r = await fetchImpl(`${String(cfg.llm.baseUrl).replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST', signal: AbortSignal.timeout(60e3), headers: { Authorization: `Bearer ${cfg.llm.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: conf.model, modalities: ['text'], stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: `data:;base64,${readFileSync(file).toString('base64')}`, format: 'mp3' } }, { type: 'text', text: VOICE_KIND_PROMPT }] }] }),
+      });
+      const raw = await r.text();
+      if (!r.ok) throw new AppError(ERR.PROVIDER_ERROR, `听声音判断失败（${r.status}）：${raw.slice(0, 200)}`);
+      let text = '', usage = null;
+      for (const l of raw.split('\n')) {
+        if (!l.startsWith('data:')) continue;
+        const d = l.slice(5).trim();
+        if (!d || d === '[DONE]') continue;
+        try { const x = JSON.parse(d); text += x.choices?.[0]?.delta?.content || ''; usage = x.usage || usage; } catch (_) {}
+      }
+      const data = parseJson(text);
+      const voice = ['speech', 'song', 'none'].includes(data?.voice) ? data.voice : '';
+      if (!voice) throw new AppError(ERR.PROVIDER_ERROR, '听声音判断没有给出结果');
+      // 一次几百个 token，约 0.1~0.3 分钱；按 0.003 元记
+      return { voice, gender: ['男', '女'].includes(data.gender) ? data.gender : '', confidence: Math.max(0, Math.min(1, Number(data.confidence) || 0)), reason: String(data.reason || '').slice(0, 40), cost: { provider: 'qwen', model: conf.model, yuan: 0.003, usage: { inTok: usage?.prompt_tokens || 0, outTok: usage?.completion_tokens || 0 } } };
+    },
+  };
 }
 
 // —— 对口型（可替换步骤）——

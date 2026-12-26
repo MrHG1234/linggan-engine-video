@@ -169,6 +169,7 @@ export function loadConfig(overrides = {}) {
       // 商品换物整条一次生成、不分段（2026-12-23 D100）；原片超过 productWholeMaxSec 按镜头切换点切成尽量少的几大段（万相一次最长 45 秒）
       productWhole: bool('PRODUCT_WHOLE', true),
       productWholeMaxSec: Math.max(5, Math.min(45, float('PRODUCT_WHOLE_MAX_SEC', 45))),
+      voiceoverTts: bool('VIDEO_VOICEOVER_TTS', true), // 画外旁白：系统配音 + 原片音乐，画面按镜头分段做（D107）；false = 让视频模型自己念
       speechAi: bool('SPEECH_BY_MODEL_AI', true), // AI 改写的口播也让人物照原片开口说（D95）
       speechChunkMaxSec: float('SPEECH_CHUNK_MAX_SEC', 15), // 12-20 实测：一次生成超过 20 秒口播明显变乱
       // 用自己口播稿的口播作品画面里的字：plan = 生成无字版、系统照原片加字（D98 默认）；model = 交给视频模型画
@@ -231,6 +232,10 @@ export function loadConfig(overrides = {}) {
       model: env('AUDIO_SEPARATION_MODEL', 'doubao-seed-audio-1-5-261128'),
       pricePerMin: float('AUDIO_SEPARATION_PRICE_PER_MIN_YUAN', 0.07), // volc-mediakit 0.07 元/分钟
     },
+    // 擦掉参考视频里的字（2026-12-25，D107）：真实环境用火山 AI MediaKit 精细化擦除（和对口型 / 分轨共用一个 Key），约 1 元/分钟；local = 退回 ffmpeg 抹糊
+    textErase: { provider: mock ? env('TEXT_ERASE_PROVIDER', 'local') : env('TEXT_ERASE_PROVIDER', 'volc-mediakit'), pricePerMin: float('TEXT_ERASE_PRICE_PER_MIN_YUAN', 1) },
+    // 听声音分辨「念的旁白」和「唱的歌」（D107）：off = 只按转出来的文字判断
+    voiceKind: { provider: mock || env('VOICE_KIND_PROVIDER', 'qwen-omni') === 'off' ? 'none' : 'qwen-omni', model: env('VOICE_KIND_MODEL', 'qwen3-omni-flash') },
     qc: { passScore: float('QC_PASS_SCORE', 0.75), maxRerender: int('QC_MAX_RERENDER', 0) }, // 12-14 老板拍板：默认不自动重做（每段只生成 1 版直接给客户看，要不要再抽一次由客户点「重做这段」）；设 ≥1 才会检查不达标时自动再做
     // 分段：每段 ≤12 秒（如 0–5 秒、5–12 秒…），逐段返回给客户检查；不满意的段单独重做
     // 每段 3~5 秒（补充说明 2）：上限 5 秒；下限 4 秒（视频编辑引擎要求 ≥4 秒）

@@ -59,7 +59,7 @@ test('D98-4 太长的段在句子之间拆开（每块不超过 15 秒）；读�
 test('D98-5 提示词（无字版）：不写字幕花字那一段，第一句不写「同步更改字幕和花字」，加一句画面干净', () => {
   const t = speechPrompt({ text: '哈喽，我们这套手镯。', voiceRef: '@音频1', person: { mode: 'talk' }, product: null, plan: { subs: [{ text: '哈喽我们这套手镯', from: 0, to: 2 }], others: [{ action: 'keep', orig: '哈喽！', text: '哈喽！', kind: '标题', from: 0, to: 1 }] }, sceneMode: 'keep', plain: true });
   assert.doesNotMatch(t, /字幕和花字：|同步更改字幕和花字|画面里只出现上面这些字/);
-  assert.match(t, /画面：这是一条干净的原始素材，画面里只有人物、手里的产品和背景，后期的字幕、花字、标签、箭头、贴纸和彩带特效都不加/);
+  assert.match(t, /画面：这是一条干净的原始素材，画面里只有人物、手里的(产品|东西)和背景，后期的字幕、花字、标签、箭头、贴纸和彩带特效都不加/);
   assert.match(t, /^参考@视频1，保持人物的动作和神态，将口播稿改成："哈喽，我们这套手镯。"，人物音色参考@音频1。/);
 });
 
@@ -108,7 +108,7 @@ test('D98-9 彩带要明说是彩带才算（贴上去的产品图 / 画中画�
   const { tailPrompt } = await import('../src/pipeline/render.js');
   const vis = [{ kind: '产品图', box: [0, 500, 1000, 900] }, { kind: '贴纸', box: [0, 0, 600, 600] }, { kind: '彩带纸屑', box: [0, 0, 1000, 400] }];
   const ls = frameLines(5, [], vis);
-  assert.deepEqual(ls.map((x) => x.kind), ['彩带'], '产品图、大块贴纸都不算彩带');
+  assert.deepEqual(ls.map((x) => x.kind).filter((x) => x !== '画中画'), ['彩带'], '产品图、大块贴纸都不算彩带');
   const arrows = [0.5, 1, 1.5, 2].map((t, i) => ({ t, kind: '箭头', text: '', box: [0.6 + i * 0.03, 0.3 - i * 0.02, 0.7 + i * 0.03, 0.4 - i * 0.02] }));
   assert.equal(mergeTracks(arrows).filter((x) => x.kind === '箭头').length, 1, '一个会动的箭头只算一个');
   const tp = tailPrompt({ speech: '想日常也戴出高级感的', textMode: 'plan' });

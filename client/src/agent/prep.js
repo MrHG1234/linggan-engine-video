@@ -49,7 +49,7 @@ export async function uploadPrep(prep, { source, prefix, upload, onProgress = ()
   const keyOf = (file) => files.find((x) => x.file === file)?.key;
   return {
     sourceKey: `${prefix}/source.mp4`, coverKey: `${prefix}/cover.jpg`, meta: prep.meta,
-    shots: prep.shots.map((s) => ({ index: s.index, start: s.start, end: s.end, duration: s.duration, keyframes: Object.fromEntries(Object.entries(s.keyframes).map(([k, f]) => [k, keyOf(f)])) })),
+    shots: prep.shots.map((s) => ({ index: s.index, start: s.start, end: s.end, duration: s.duration, ...(s.fade ? { fade: s.fade } : {}), keyframes: Object.fromEntries(Object.entries(s.keyframes).map(([k, f]) => [k, keyOf(f)])) })),
     segments: prep.segments.map((s) => ({ index: s.index, shotIndexes: s.shotIndexes, start: s.start, end: s.end, duration: s.duration, clipKey: keyOf(s.clip) })),
   };
 }

@@ -1,10 +1,10 @@
 // ffmpeg 封装（客户端与服务端共用）。所有函数只依赖 ffmpeg/ffprobe 可执行文件。
 // 路径优先级：显式 setBinaries() > 环境变量 FFMPEG_PATH/FFPROBE_PATH > ffmpeg-static/ffprobe-static。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, statSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
-import { platform } from 'node:os';
+import { platform, tmpdir } from 'node:os';
 
 // eslint-disable-next-line no-undef
 const req = typeof require === 'function' ? require : createRequire(import.meta.url); // 兼容 esbuild 打包成 CJS（Electron 主进程）
@@ -78,8 +78,57 @@ export async function probe(file) {
 export async function detectShots(file, { threshold = 0.18, minLen = 0.6, duration } = {}) {
   const dur = duration ?? (await probe(file)).duration;
   const { stderr } = await ffmpeg(['-i', file, '-an', '-sn', '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'], { timeoutMs: 20 * 60e3 }).catch((e) => ({ stderr: e.stderr || '' }));
-  const cuts = [...stderr.matchAll(/pts_time:([\d.]+)/g)].map((m) => Number(m[1])).filter((t) => t > 0.05 && t < dur - 0.05).sort((a, b) => a - b);
-  return shotsFromCuts(cuts, dur, minLen);
+  const hard = [...stderr.matchAll(/pts_time:([\d.]+)/g)].map((m) => Number(m[1])).filter((t) => t > 0.05 && t < dur - 0.05);
+  // 叠化（前后两个画面慢慢混过去）不是突变，上面那种办法认不出来：另外找一遍，叠化正中当换镜头的地方（D107）
+  const fades = await detectDissolves(file).catch(() => []);
+  const cuts = [...hard.filter((t) => !fades.some((f) => t > f.from - 0.1 && t < f.to + 0.1)), ...fades.map((f) => f.at)].sort((a, b) => a - b);
+  return shotsFromCuts(cuts, dur, minLen).map((s) => { const f = fades.find((x) => Math.abs(x.at - s.start) < 0.02); return f ? { ...s, fade: [f.from, f.to] } : s; });
+}
+
+/**
+ * 找叠化转场（D107）：叠化进行到一半时，画面正好约等于前后两个画面的平均；运镜、人物动作、硬切都没有这个特征。
+ * 12-25 国风那条实测：3 处叠化这个比值 0.09~0.26，其余地方都在 0.43 以上。返回 [{ at, from, to }]（秒）。
+ */
+export async function detectDissolves(file, { fps = 10, minDiff = 40, maxRatio = 0.32 } = {}) {
+  const w = 36, h = 64, size = w * h * 3;
+  const dir = mkdtempSync(join(tmpdir(), 'fade-'));
+  const raw = join(dir, 'f.rgb');
+  try {
+    await ffmpeg(['-i', file, '-an', '-sn', '-vf', `fps=${fps},scale=${w}:${h}:flags=area,format=rgb24`, '-f', 'rawvideo', raw], { timeoutMs: 20 * 60e3 });
+    const buf = readFileSync(raw);
+    return dissolvesOf((i) => buf.subarray(i * size, (i + 1) * size), Math.floor(buf.length / size), { fps, minDiff, maxRatio });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+export function dissolvesOf(frame, n, { fps = 10, minDiff = 40, maxRatio = 0.32 } = {}) {
+  const at = (i, d) => {
+    if (i - d < 0 || i + d >= n) return null;
+    const a = frame(i - d), b = frame(i + d), m = frame(i);
+    let diff = 0, off = 0;
+    for (let k = 0; k < a.length; k++) { diff += Math.abs(a[k] - b[k]); off += Math.abs(m[k] - (a[k] + b[k]) / 2); }
+    return { diff: diff / a.length, ratio: off / Math.max(1, diff) };
+  };
+  const wide = [Math.round(fps * 0.5), Math.round(fps * 0.8)], near = Math.max(1, Math.round(fps * 0.3));
+  const best = Array.from({ length: n }, (_, i) => {
+    const r = wide.map((d) => at(i, d)).filter((x) => x && x.diff >= minDiff && x.ratio <= maxRatio);
+    return r.length ? Math.min(...r.map((x) => x.ratio)) : null;
+  });
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (best[i] == null) continue;
+    let j = i;
+    while (j + 1 < n && best[j + 1] != null) j++;
+    // 一处叠化连着好几帧都像：最像的那一帧是正中；两头到「和前后 0.3 秒的平均对不上」为止
+    let c = i;
+    for (let k = i; k <= j; k++) if (best[k] < best[c]) c = k;
+    const mixed = (k) => { const x = at(k, near); return !!x && x.diff >= minDiff * 0.5 && x.ratio <= 0.36; };
+    let a = c, b = c;
+    while (a - 1 >= 0 && mixed(a - 1)) a--;
+    while (b + 1 < n && mixed(b + 1)) b++;
+    // 只有 1 帧像的是硬切 / 闪一下，不算
+    if (b - a >= 2) out.push({ at: r3((a + b) / 2 / fps), from: r3(Math.max(0, (a - 1) / fps)), to: r3((b + 1) / fps) });
+    i = Math.max(j, b);
+  }
+  return out;
 }
 
 export function shotsFromCuts(cuts, dur, minLen = 0.6) {
@@ -287,7 +336,9 @@ export async function extractKeyframes(file, shots, outDir, { width = 720, concu
     while (next < shots.length) {
       const k = next++;
       const s = shots[k];
-      const pts = { first: s.start + Math.min(0.05, s.duration / 4), mid: s.start + s.duration / 2, last: Math.max(s.start, s.end - 0.08) };
+      // 两头是叠化的：避开混在一起的那几帧（不然看图会说「人物有重影」，照着写的提示词也跟着错，D107）
+      const a = s.fade ? Math.min(s.fade[1], s.end) : s.start, after = shots[k + 1]?.fade, b = after ? Math.max(after[0], a) : s.end, d = b - a;
+      const pts = { first: a + Math.min(0.05, d / 4), mid: a + d / 2, last: Math.max(a, b - 0.08) };
       const files = {};
       for (const [name, t] of Object.entries(pts)) files[name] = await extractFrame(file, t, join(outDir, `shot${String(s.index).padStart(2, '0')}_${name}.jpg`), { width });
       res[k] = files;
@@ -451,6 +502,35 @@ export async function eraseText(file, out, boxes) {
   });
   if (!f.length) { await ffmpeg(['-i', file, '-c', 'copy', out]); return out; }
   await ffmpeg(['-i', file, '-vf', f.join(','), '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p', '-c:a', 'copy', out]);
+  return out;
+}
+
+/**
+ * 片头闪一下的封面（2026-12-25，D107）：有的原片开头一两帧是封面图（别人的脸、别的产品），马上切到正片，
+ * 照着它生成，新片开头也会闪一下原片的封面。0.4 秒以内从一张定住的图切到正片 → 返回切换的时间，没有返回 0。
+ */
+export async function headFlash(file, { maxSec = 0.4, thr = 24 } = {}) {
+  const W = 48, H = 84, N = W * H;
+  const info = await probe(file);
+  if (!(info.duration > 1.5)) return 0;
+  const raw = `${file}.head.gray`;
+  await ffmpeg(['-i', file, '-t', '1', '-an', '-vf', `scale=${W}:${H},format=gray`, '-f', 'rawvideo', raw]);
+  const b = readFileSync(raw);
+  try { (await import('node:fs')).unlinkSync(raw); } catch (_) {}
+  const n = Math.floor(b.length / N), fps = info.fps || 30;
+  const d = [];
+  for (let i = 1; i < n; i++) { let s = 0; for (let k = 0; k < N; k++) s += Math.abs(b[i * N + k] - b[(i - 1) * N + k]); d.push(s / N); }
+  // 第一次整屏切换：切之前画面是定住的（封面图不会动），切完后面几帧是稳的（还在一直大变 = 快节奏闪切 / 甩镜头，不动）
+  const cut = d.findIndex((x) => x > thr);
+  const at = cut + 1;
+  if (cut < 0 || at / fps > maxSec + 1e-6) return 0;
+  if (d.slice(0, cut).some((x) => x > 3) || d.slice(cut + 1, cut + 5).some((x) => x > thr * 0.8)) return 0;
+  return Math.round((at / fps) * 1000) / 1000;
+}
+/** 去掉片头闪的那一下：用正片的第一帧顶上，总时长和声音都不变 */
+export async function coverHeadFlash(file, out, sec) {
+  ensureDir(out);
+  await ffmpeg(['-i', file, '-vf', `trim=start=${(sec + 0.001).toFixed(3)},setpts=PTS-STARTPTS,tpad=start_duration=${sec.toFixed(3)}:start_mode=clone`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', out]);
   return out;
 }
 

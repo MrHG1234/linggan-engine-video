@@ -21,6 +21,7 @@ const active = (p, types) => p.jobs.some((j) => types.includes(j.type) && ['queu
 const VIDEO_TYPES = [
   { key: 'outfit', label: '卡点变装', desc: '音乐卡点换多套衣服' },
   { key: 'talk', label: '出镜口播', desc: '真人露脸说，讲干货或带货' },
+  { key: 'voice', label: '画外旁白', desc: '人出镜但不开口，声音是旁白' },
   { key: 'product', label: '商品换物', desc: '只换产品或不露脸展示' },
 ];
 
@@ -85,7 +86,7 @@ function Confirm({ p, reload }) {
   const [gaveUp, setGaveUp] = useState(false); // 存了 3 次都没成：不再给「过会儿再试」，开始做时会重新下载
   const saved = bm?.saved?.status || 'none';
   const parsing = saved === 'none' || saved === 'downloading';
-  // 视频类型三选一（D100）：原视频存好后系统自动识别并选好，用户点了就以用户为准；点一下立刻存
+  // 视频类型四选一（D100、D107）：原视频存好后系统自动识别并选好，用户点了就以用户为准；点一下立刻存
   const auto = bm?.videoTypeAuto || null;
   const detecting = !!p.videoTypeDetecting || (parsing && !auto);
   const [vt, setVtState] = useState(p.videoType || '');
@@ -154,7 +155,7 @@ function Confirm({ p, reload }) {
                   : detecting ? <><span className="spinner" style={{ width: 12, height: 12 }} />原视频存好后系统会自动识别，也可以先自己选</>
                     : '选了会更快，不选也行'}
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, marginTop: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, marginTop: 8 }}>
             {VIDEO_TYPES.map((v) => {
               const on = shownVt === v.key;
               return (

@@ -77,6 +77,50 @@ export function splitSentencesAtSilence(sentences = [], env = [], { step = 0.05,
   return out;
 }
 
+/**
+ * 用画面上的字幕改正语音转写听错的字（D107）：国风旁白「度己一生」被听成「妒极一生」，改写和查重都会跟着错。
+ * 很保守：这句话时间里的字幕连起来和转写字数一样、六成以上的字相同才改（同音错字正是这种情况），只换字、标点照旧。
+ * said：[{ t, text }]（逐条字幕原文，按时间）。返回 { sentences, fixed }。
+ */
+export function fixByCaptions(sentences = [], said = [], { pad = 1 } = {}) {
+  const bare = (t) => [...String(t || '').replace(/[\s，。！？、；：,.!?;:"“”'‘’（）()《》【】「」…—\-~～]/g, '')];
+  let fixed = 0;
+  const same = (a, b) => a.length === b.length && a.filter((x, i) => x === b[i]).length;
+  const out = (sentences || []).map((s) => {
+    const src = bare(s.text);
+    if (src.length < 2) return s;
+    // 同一条字幕隔半秒又读了一遍、有一两个字读得不一样：几种读法都留着试
+    const near = said.filter((x) => x.t >= Number(s.start) - pad && x.t <= Number(s.end) + pad).map((x) => bare(x.text)).filter((x) => x.length);
+    let pos = 0; const dst = [...src]; let hit = 0;
+    for (const cap of near) {
+      // 在这句话里找和这条字幕最像的一截（从上一条的位置往后）
+      let best = null;
+      for (let k = Math.max(0, pos - cap.length); k + cap.length <= src.length; k++) { const n = same(cap, src.slice(k, k + cap.length)); if (n && (!best || n > best.n)) best = { k, n }; }
+      if (!best || best.n / cap.length < 0.5 || best.n === cap.length) { if (best) pos = best.k + cap.length; continue; }
+      if (cap.some((x, i) => x !== dst[best.k + i])) { cap.forEach((x, i) => { dst[best.k + i] = x; }); hit++; }
+      pos = best.k + cap.length;
+    }
+    if (!hit) return s;
+    fixed++;
+    let i = 0;
+    const put = (t) => [...String(t)].map((ch) => (bare(ch).length ? dst[i++] ?? ch : ch)).join('');
+    const text = put(s.text);
+    i = 0;
+    const words = Array.isArray(s.words) ? s.words.map((w) => ({ ...w, w: put(w.w) })) : s.words;
+    return { ...s, text, ...(words ? { words } : {}), asrText: s.text };
+  });
+  return { sentences: out, fixed };
+}
+
+/** 一句话里每个逗号大概在第几秒（按字数摊） */
+function commaTimes(s) {
+  const parts = String(s.text || '').split(/[，,、；;：:]/).map((x) => [...x.replace(/[。！？!?\s]/g, '')].length);
+  const sum = parts.reduce((a, b) => a + b, 0);
+  if (!sum) return [];
+  let acc = 0;
+  return parts.slice(0, -1).map((n) => { acc += n; return Number(s.start) + ((Number(s.end) - Number(s.start)) * acc) / sum; });
+}
+
 /** 句子之间的停顿：在 ASR 边界前后找最安静的那一小段（env：每 step 秒一个 dB 值） */
 export function calibrateSentences(sentences = [], env = [], { step = 0.05, before = 1.6, after = 0.6, minDb = -32, splitSilence = 0.8, splitMinPart = 0.35 } = {}) {
   const out = (sentences || []).map((s) => ({ ...s }));
@@ -90,17 +134,26 @@ export function calibrateSentences(sentences = [], env = [], { step = 0.05, befo
       const lo = Math.max(Number(a.start) + 0.3, asr - before);
       const hi = Math.min(Number(b.end) - 0.3, asr + after);
       if (!(hi > lo)) continue;
-      let best = null;
+      // 停顿 = 连着安静（≤ minDb）的一小段；挪得远（> 0.6 秒）的要更可靠：够长，而且不是这句话中间逗号那里的停顿
+      // （12-25 国风旁白「让人三尺，度己一生」念得慢，第 1 句被切在逗号上，后半句全挤到下一句里）
+      const commas = commaTimes(a);
+      let best = null, run = null;
+      const close = () => {
+        if (!run) return;
+        const mid = (run.s0 + run.s1) / 2;
+        const far = asr - run.s1 > 0.6;
+        if (!(far && (run.s1 - run.s0 < step * 1.5 || commas.some((x) => Math.abs(x - mid) <= 0.3))) && (!best || run.v < best.v)) best = run;
+        run = null;
+      };
       for (let t = lo; t <= hi + 1e-9; t += step) {
         const v = at(t);
-        if (best == null || v < best.v) best = { t, v };
+        if (v > minDb) { close(); continue; }
+        if (run) { run.s1 = t; run.v = Math.min(run.v, v); } else run = { s0: t, s1: t, v };
       }
+      close();
       // 不够安静（找不到真正的停顿）就保留 ASR 的边界
-      if (!best || best.v > minDb) continue;
-      // 停顿的范围：从最安静的点往两边扩到 -32dB 以上为止
-      let s0 = best.t, s1 = best.t;
-      while (s0 - step >= lo && at(s0 - step) <= minDb) s0 -= step;
-      while (s1 + step <= hi && at(s1 + step) <= minDb) s1 += step;
+      if (!best) continue;
+      const { s0, s1 } = best;
       const end = r3(s0), start = r3(Math.max(s0, s1));
       if (Math.abs(end - Number(a.end)) < 0.05 && Math.abs(start - Number(b.start)) < 0.05) continue;
       a.asrEnd = a.asrEnd ?? a.end; b.asrStart = b.asrStart ?? b.start;
@@ -198,8 +251,10 @@ export function mergeSpeechChunks(plan = [], { maxSec = 20 } = {}) {
  * 太长的段在句子之间拆开（D98，12-20 实测：一次生成 26~32 秒口播明显变乱，20 秒以内稳）：
  * 超过 maxSec 的段，在段内的句间停顿里挑最接近等分点的位置切开，每块不短于 minSec；段内没有句间停顿的不拆。
  */
-export function splitLongChunks(plan = [], sentences = [], { maxSec = 15, minSec = 4 } = {}) {
+export function splitLongChunks(plan = [], sentences = [], { maxSec = 15, minSec = 4, shotCuts = [] } = {}) {
   if (!Array.isArray(plan) || !(maxSec > 0)) return plan;
+  // 换镜头的地方接缝看不出来：那里的停顿优先（当作近 2 秒）
+  const cost = (g, ideal) => Math.abs(g - ideal) - (shotCuts.some((c) => Math.abs(Number(c) - g) <= 0.5) ? 2 : 0);
   const gaps = sentenceGaps(sentences);
   const out = [];
   for (const x of plan) {
@@ -211,7 +266,7 @@ export function splitLongChunks(plan = [], sentences = [], { maxSec = 15, minSec
     let from = start;
     for (let k = 1; k < n; k++) {
       const ideal = start + ((end - start) * k) / n;
-      const g = inner.filter((v) => v > from + minSec - 1e-6).sort((a, b) => Math.abs(a - ideal) - Math.abs(b - ideal))[0];
+      const g = inner.filter((v) => v > from + minSec - 1e-6).sort((a, b) => cost(a, ideal) - cost(b, ideal))[0];
       if (g == null) break;
       cuts.push(g); from = g;
     }
@@ -247,6 +302,126 @@ export function splitSubtitles(text, n) {
     parts.splice(k, 1, s.slice(0, m), s.slice(m));
   }
   return parts.map((t) => ({ text: t, highlight: '' }));
+}
+
+/** 一条字幕最多几个字：再长就换下一条（真正能放几个字按画面宽度和字号算，见 text-plan 的 captionCapacity） */
+export const CAPTION_MAX = 14;
+const wordSeg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
+/** 一个太长的短句拆成几条：切在词和词之间，尽量均匀，优先切在「的 / 了 / 就」这类字后面 */
+function cutClause(s, max) {
+  const chars = [...s];
+  const n = Math.ceil(chars.length / max);
+  if (n <= 1) return [s];
+  const stops = []; // 可以切的位置（第几个字之后）
+  if (wordSeg) { let k = 0; for (const x of wordSeg.segment(s)) { k += [...x.segment].length; stops.push(k); } } else for (let k = 1; k < chars.length; k++) stops.push(k);
+  const out = [];
+  let from = 0;
+  for (let i = n; i > 1; i--) {
+    const left = chars.length - from;
+    const ideal = from + left / i;
+    const lo = Math.max(from + 1, chars.length - (i - 1) * max), hi = Math.min(from + max, chars.length - 1);
+    const cands = stops.filter((k) => k >= lo && k <= hi);
+    const score = (k) => Math.abs(k - ideal) - (/[的了着过都就也会是在]/.test(chars[k - 1]) ? 1.5 : 0) + (/[的了着过样们吗呢吧啊]/.test(chars[k] || '') ? 4 : 0);
+    const at = cands.length ? cands.sort((a, b) => score(a) - score(b))[0] : Math.max(lo, Math.min(hi, Math.round(ideal)));
+    out.push(chars.slice(from, at).join(''));
+    from = at;
+  }
+  out.push(chars.slice(from).join(''));
+  return out;
+}
+/**
+ * 一段话拆成一条条短字幕（2026-12-25，D107）：按标点（就是说话的停顿）拆，一条不超过 max 个字；
+ * 太长的短句在词和词之间再拆，不到 min 个字的零碎短句和旁边的并成一条（中间留个空格）。
+ * 拼起来（去标点、空格）和原文一字不差。返回 ['心宽一寸', '路就宽一丈', …]
+ */
+export function captionLines(text, { max = CAPTION_MAX, min = 4 } = {}) {
+  const lim = Math.max(4, Math.floor(max));
+  const parts = String(text || '').split(/(?<=[，。！？、；：,.!?;:…\n])/).map((x) => x.replace(/^[\s，。！？、；：,.!?;:…]+|[\s，。！？、；：,.!?;:…]+$/g, '')).filter((x) => bareText(x));
+  const out = [];
+  for (const p of parts) out.push(...cutClause(p, lim));
+  const len = (s) => [...s].length;
+  for (let i = 0; i < out.length && out.length > 1;) {
+    if (len(out[i]) >= min) { i++; continue; }
+    // 零碎短句：优先并进后一条（「哈喽」+「我们这套手镯」），放不下就并进前一条，都放不下就单独一条
+    if (i + 1 < out.length && len(out[i]) + len(out[i + 1]) + 1 <= lim) { out.splice(i, 2, `${out[i]} ${out[i + 1]}`); continue; }
+    if (i > 0 && len(out[i - 1]) + len(out[i]) + 1 <= lim) { out.splice(i - 1, 2, `${out[i - 1]} ${out[i]}`); continue; }
+    i++;
+  }
+  return out;
+}
+
+/**
+ * 太长的字幕拆短：subs = [{ text, highlight, from?, to?, … }]，拼起来是口播稿 speech（可以缺开头 / 结尾几个字）。
+ * 不超过 max 个字的原样留着（保持原片那种断法）；超过的回到口播稿里找到带标点的原文，再按 captionLines 拆，时间按字数分。
+ */
+export function refineCaptions(subs, speech, { max = CAPTION_MAX } = {}) {
+  const src = [...String(speech || '')];
+  const idx = []; // 去掉标点后的第 k 个字在原文里的位置
+  src.forEach((c, i) => { if (bareText(c)) idx.push(i); });
+  const bare = idx.map((i) => src[i]).join('');
+  let at = 0;
+  const out = [];
+  for (const x of subs || []) {
+    const b = bareText(x.text);
+    const n = [...b].length;
+    const k = b ? [...bare.slice(0, Math.max(0, bare.indexOf(b, [...bare].slice(0, at).join('').length)))].length : -1;
+    const found = b && bare.indexOf(b, [...bare].slice(0, at).join('').length) >= 0;
+    if (found) at = k + n;
+    if ([...String(x.text || '')].length <= max) { out.push(x); continue; }
+    const full = found ? src.slice(idx[k], idx[k + n - 1] + 1).join('') : String(x.text);
+    const parts = captionLines(full, { max });
+    if (parts.length < 2) { out.push(x); continue; }
+    const total = parts.reduce((a, p) => a + bareText(p).length, 0) || 1;
+    const t0 = Number(x.from), t1 = Number(x.to);
+    let acc = 0;
+    parts.forEach((p) => {
+      const a = acc; acc += bareText(p).length;
+      const time = Number.isFinite(t0) && Number.isFinite(t1) ? { from: r3(t0 + ((t1 - t0) * a) / total), to: r3(t0 + ((t1 - t0) * acc) / total) } : {};
+      out.push({ ...x, ...time, text: p, highlight: x.highlight && p.includes(x.highlight) ? x.highlight : '' });
+    });
+  }
+  return out;
+}
+
+/**
+ * 字幕按人真正说到哪几个字来定时间：lines = 一条条字幕文字，words = 把这段声音转成文字得到的字级时间 [{ w, s, e }]。
+ * 逐字对齐（多字、漏字、个别听错都能跨过去）；对上的不到六成就返回 null，由调用方退回按停顿估。
+ * 返回 [{ start, end }]：和 lines 一一对应，从说到第一个字开始，到下一条开始（中间空得久就早点收）。
+ */
+export function alignCaptions(lines, words, { start = 0, end = Infinity, lead = 0.05, hold = 0.35, gap = 0.6 } = {}) {
+  const want = [];
+  (lines || []).forEach((t, i) => { for (const c of bareText(t).toLowerCase()) want.push({ c, i }); });
+  const got = [];
+  for (const w of words || []) {
+    const cs = [...bareText(w?.w).toLowerCase()];
+    const s = Number(w?.s), e = Number(w?.e);
+    if (!cs.length || !Number.isFinite(s) || !Number.isFinite(e)) continue;
+    cs.forEach((c, k) => got.push({ c, s: s + ((e - s) * k) / cs.length, e: s + ((e - s) * (k + 1)) / cs.length }));
+  }
+  const m = want.length, n = got.length;
+  if (!m || !n || !lines.length) return null;
+  // 最长公共子序列：want[a] ↔ got[b]
+  const L = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let a = m - 1; a >= 0; a--) for (let b = n - 1; b >= 0; b--) L[a][b] = want[a].c === got[b].c ? L[a + 1][b + 1] + 1 : Math.max(L[a + 1][b], L[a][b + 1]);
+  if (L[0][0] / m < 0.6) return null;
+  const hit = new Array(m).fill(null);
+  for (let a = 0, b = 0; a < m && b < n;) { if (want[a].c === got[b].c) { hit[a] = got[b]; a++; b++; } else if (L[a + 1][b] >= L[a][b + 1]) a++; else b++; }
+  const spans = lines.map((_, i) => {
+    const ks = want.map((x, k) => (x.i === i ? k : -1)).filter((k) => k >= 0);
+    const on = ks.filter((k) => hit[k]);
+    if (!on.length) return null;
+    // 第一个字没对上：按每字 0.2 秒往前推
+    return { s: hit[on[0]].s - (on[0] - ks[0]) * 0.2, e: hit[on.at(-1)].e + (ks.at(-1) - on.at(-1)) * 0.2 };
+  });
+  if (spans.some((x) => !x)) return null;
+  const top = Number.isFinite(end) ? end : spans.at(-1).e + hold;
+  const st = [];
+  spans.forEach((x, i) => st.push(Math.min(top, Math.max(i ? st[i - 1] + 0.2 : start, x.s - lead))));
+  return spans.map((x, i) => {
+    const next = i + 1 < st.length ? st[i + 1] : top;
+    const own = Math.min(next, Math.max(st[i] + 0.2, x.e + hold));
+    return { start: r3(st[i]), end: r3(i + 1 < st.length && next - x.e <= gap ? next : own) };
+  });
 }
 
 const r3 = (x) => Math.round(Number(x) * 1000) / 1000;

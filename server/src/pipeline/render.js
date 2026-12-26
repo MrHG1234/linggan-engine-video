@@ -12,16 +12,17 @@ import { loadSkill } from '../prompts/skills/index.js';
 import { AppError, ERR, ERROR_TEXT, isRetryable } from '@lj/shared';
 import { NonRetryableError, YieldSignal, WaitSignal } from '../queue/index.js';
 import { productRefs, personRefs, sceneRef, sceneAsset, lookPlanOf, segmentProducts, segmentProductName, lookedProductNames } from './assets.js';
-import { maskVideo, lastFrame, extractFrame, probe, toDataUrl, buildAudioTrack, sliceAudio, muxPreview, limitFps, cutSegment } from '@lj/media';
+import { ffmpeg, maskVideo, lastFrame, extractFrame, probe, toDataUrl, buildAudioTrack, sliceAudio, muxPreview, limitFps, cutSegment, headFlash, coverHeadFlash, eraseText } from '@lj/media';
 import { fetchBuffer } from '../providers/http.js';
 import { latestScript, narrationOf } from './script.js';
 import { normalizeContract, checkContract, textsInSegment, modelTextPrompt, subsInSegment, keepsOriginalTexts, originalContract } from './texts.js';
-import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash } from './timeline.js';
+import { textModeOf, outLenOf, tailGenSec, speechByModel, voiceChosen, planSpeech, checkSpeechPlan, speechPlanHash, voiceoverWork, shotGenSec } from './timeline.js';
 import { wholeOutfitRequest } from './outfit-whole.js';
 import { checkOutfits, planFix, buildFixRef, fixPrompt, spliceFix, steadyTail } from './outfit-fix.js';
 import { productSlot, wholeProductPrompt } from './product-whole.js';
-import { speechSegPlan, speechScene, speechPersonRefs, speechPrompt } from './speech-plan.js';
-import { eraseBoxesFor } from './text-plan.js';
+import { speechSegPlan, speechScene, speechPersonRefs, speechPrompt, segScenes } from './speech-plan.js';
+import { eraseBoxesFor, erasePlanFor } from './text-plan.js';
+import { speakerOf } from './video-type.js';
 import { allDone } from './parallel.js';
 
 /** 没选背景图时背景怎么处理：客户选了「保持原视频的背景」→ keep；否则按全局（默认 similar：换成相近场景） */
@@ -221,29 +222,106 @@ export async function optimizeVideoPrompt(S, ctx, { engine, draft, roles, segIdx
   return { prompt, opt };
 }
 
-/** 默认路径「参考帧先擦字」：把这一段参考视频里的原片文字擦掉，模型才会出干净画面 */
-async function ensureCleanClip(S, p, seg, dir) {
-  if (textModeOf(S, p) === 'model') return seg.clip_key; // 模型写字：不擦原片的字，让模型看得到原来的样式
-  if (seg.masked_keys?.clean) return seg.masked_keys.clean;
-  // 无字版（D98）：用看原视频时 OCR 精确记下的框（字幕那条整段统一擦、产品标签连小图标一起擦）；没记下就退回大概的文字框
+/** 这一段参考视频要擦哪些字：regions 给精细化擦除（D107），boxes 给本地抹糊兜底；不用擦返回 null */
+export function eraseJobOf(S, p, seg) {
+  if (textModeOf(S, p) === 'model') return null; // 模型写字：不擦原片的字，让模型看得到原来的样式
+  // 无字版（D98）：用看原视频时 OCR 精确记下的框；没记下就退回大概的文字框
   const ov = textModeOf(S, p) === 'plan' ? p.storyboard?.overlays?.tracks : null;
   const from = seg.ref_start ?? seg.start, to = seg.ref_end ?? seg.end;
-  const boxes = ov ? eraseBoxesFor(ov, from, to) : textsInSegment(p.storyboard?.texts || [], seg).filter((t) => !t.boxUnsure).map((t) => ({ ...t.box, start: t.relStart, end: t.relEnd }));
-  if (!boxes.length) return seg.clip_key;
-  const { eraseText } = await import('@lj/media');
-  const src = await S.localCopy(seg.clip_key, dir);
-  const out = join(dir, `seg_${seg.idx}_clean.mp4`);
-  await eraseText(src, out, boxes);
-  const key = seg.clip_key.replace(/\.mp4$/, '_clean.mp4');
-  await S.putFile(key, out);
-  const masked = { ...(seg.masked_keys || {}), clean: key };
+  const rough = ov ? [] : textsInSegment(p.storyboard?.texts || [], seg).filter((t) => !t.boxUnsure && t.box);
+  const boxes = ov ? eraseBoxesFor(ov, from, to) : rough.map((t) => ({ ...t.box, start: t.relStart, end: t.relEnd }));
+  if (!boxes.length) return null;
+  const tracks = ov || rough.map((t) => ({ kind: t.style === '字幕' ? '字幕' : '花字', box: [Number(t.box.x), Number(t.box.y), Number(t.box.x) + Number(t.box.w), Number(t.box.y) + Number(t.box.h)], start: from, end: to }));
+  return { boxes, regions: erasePlanFor(tracks, from, to) };
+}
+
+/**
+ * 参考视频的准备（D107）：片头闪一下的封面先盖掉，再把原片的字擦干净。同一段同时只做一次——
+ * 看完原视频就先在后台做（prefetchClean，擦一段要两三分钟），轮到生成这一段时直接等它的结果。
+ * 返回 { key, cost, warn }；key = 处理好的片段（没有要处理的就是原来的 clip_key）。
+ */
+const cleaning = new Map();
+function startClean(S, p, seg) {
+  const job = eraseJobOf(S, p, seg);
+  const head = Number(seg.start) < 0.05 && !p.storyboard?.outfitWhole; // 卡点变装开头的快闪是节奏的一部分，不动
+  if (!job && !head) return null;
+  const id = `${seg.clip_key}|${sha(JSON.stringify([job, head]))}`;
+  if (cleaning.has(id)) return cleaning.get(id);
+  const run = async () => {
+    const dir = S.tmpDir('clean');
+    try {
+      let key = seg.clip_key, src = null, warn = '', cost = null;
+      // 只是看看片头有没有闪一下封面：片段取不到就当没有，不为这个让整段失败
+      try { src = await S.localCopy(key, dir); } catch (e) { if (job) throw e; return { key, cost, warn }; }
+      if (head) {
+        const sec = await headFlash(src).catch(() => 0);
+        if (sec > 0) {
+          src = await coverHeadFlash(src, join(dir, 'head.mp4'), sec);
+          key = seg.clip_key.replace(/\.mp4$/, '_head.mp4');
+          await S.putFile(key, src);
+        }
+      }
+      if (!job) return { key, cost, warn };
+      const out = join(dir, 'clean.mp4');
+      const outKey = seg.clip_key.replace(/\.mp4$/, '_clean.mp4');
+      const er = S.providers.textEraser;
+      if (er?.enabled && job.regions) {
+        try {
+          const info = await probe(src);
+          const raw = join(dir, 'erased.mp4');
+          // 没成先再来一次：退回本地抹糊的画面，视频模型会把糊痕照着画出来，等于白花生成的钱（D107）
+          const go = async () => er.erase({ url: await S.modelUrl(key), ...job.regions, out: raw, durationSec: info.duration });
+          const r = await go().catch((e) => { if (/超时/.test(e.message)) throw e; return go(); });
+          cost = r.cost;
+          const got = await probe(raw);
+          if (Math.abs(got.duration - info.duration) > 0.3 || Math.abs(got.width / got.height - info.width / info.height) > 0.02) throw new Error(`擦完的片段对不上（${got.width}×${got.height}，${got.duration.toFixed(2)} 秒）`);
+          // 擦完的文件码率很高（16 秒 40MB），压回正常大小再发给视频模型；声音用原来的
+          await ffmpeg(['-i', raw, '-i', src, '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', out]);
+          await S.putFile(outKey, out);
+          return { key: outKey, cost, warn };
+        } catch (e) { warn = `原片的字没擦干净（${e.message}），先用老办法抹掉，字的位置可能会有点糊`; }
+      }
+      await eraseText(src, out, job.boxes);
+      await S.putFile(outKey, out);
+      return { key: outKey, cost, warn };
+    } finally { S.rmTmp(dir); }
+  };
+  const p1 = run();
+  cleaning.set(id, p1);
+  p1.catch(() => cleaning.delete(id)); // 没成的下次重来
+  return p1;
+}
+/** 看完原视频就先在后台擦字（不挡流程、不报错；真正用到时再记费用） */
+export function prefetchClean(S, projectId) {
+  if (!S.providers.textEraser?.enabled) return;
+  const p = S.project(projectId);
+  for (const r of S.db.all("SELECT id FROM segments WHERE project_id=? AND coalesce(kind,'')!='tail' ORDER BY idx", projectId)) {
+    const seg = segRow(S, r.id);
+    if (seg?.clip_key && !seg.masked_keys?.clean) startClean(S, p, seg)?.catch(() => {});
+  }
+}
+
+/** 默认路径「参考帧先擦字」：把这一段参考视频里的原片文字擦掉，模型才会出干净画面 */
+async function ensureCleanClip(S, ctx, p, seg) {
+  if (seg.masked_keys?.clean) return seg.masked_keys.clean;
+  const job = startClean(S, p, seg);
+  if (!job) return seg.clip_key;
+  let done = false;
+  job.then(() => { done = true; }, () => { done = true; });
+  await Promise.race([job.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+  if (!done) ctx.log(`第 ${seg.idx + 1} 段：正在把原片的字擦干净，忙的时候要几分钟`);
+  while (!done) { ctx.checkCancel?.(); await Promise.race([job.catch(() => {}), new Promise((r) => setTimeout(r, 2000))]); }
+  const r = await job;
+  if (r.cost && !r.billed) { r.billed = true; S.recordCost(ctx, r.cost, { kind: 'video', note: `擦掉原片的字 段${seg.idx + 1}`, label: `第 ${seg.idx + 1} 段画面处理` }); }
+  if (r.warn) ctx.warn(`第 ${seg.idx + 1} 段${r.warn}`);
+  const masked = { ...(seg.masked_keys || {}), clean: r.key };
   setSeg(S, seg.id, { masked_keys: masked });
   seg.masked_keys = masked;
-  return key;
+  return r.key;
 }
 
 async function ensureMaskedClip(S, ctx, p, seg, level, dir) {
-  const base = await ensureCleanClip(S, p, seg, dir);
+  const base = await ensureCleanClip(S, ctx, p, seg);
   if (level === 'none') return base;
   if (seg.masked_keys?.[level]) return seg.masked_keys[level];
   ctx.log(`第 ${seg.idx + 1} 段：换一种画面处理方式重试`);
@@ -280,6 +358,24 @@ async function ensureMaskedClip(S, ctx, p, seg, level, dir) {
  * 新切的片段在 cutSegment 已限制过帧率；这里兜住存量片段（本次改造前就已上传到存储里的）。
  * 压过帧率的版本按 _fps60 后缀缓存到存储，同一段不重复重编码。
  */
+/**
+ * 画外旁白的参考视频（D107）：去掉声音（留着旁白模型会跟着念），再放慢到要生成的长度——
+ * 叠化那几帧去掉以后短了一点，直接在参考里补齐，生成出来的画面就是正常速度，不用合成时再拉。
+ */
+async function muteClip(S, ctx, seg, key, dir, genSec) {
+  const src = await S.localCopy(key, dir);
+  const info = await probe(src);
+  const k = genSec / info.duration;
+  const slow = k > 1.03;
+  const outKey = key.replace(/\.mp4$/, `_mute${slow ? Math.round(genSec * 100) : ''}.mp4`);
+  if (await S.storage.exists(outKey).catch(() => false)) return outKey;
+  const out = join(dir, `mute_${seg.idx}.mp4`);
+  const fps = Math.min(30, Math.round(info.fps || 30));
+  await ffmpeg(['-i', src, '-an', ...(slow ? ['-vf', `setpts=PTS*${k.toFixed(4)},minterpolate=fps=${fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`] : []), '-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out], { timeoutMs: 10 * 60e3 });
+  await S.putFile(outKey, out);
+  return outKey;
+}
+
 async function ensureModelSafeClip(S, ctx, p, seg, key, dir) {
   // 帧率兜底是尽力而为：拿不到文件 / 探测失败都不能挡住生成（否则一个读盘问题会让整段做不出来）。
   // 真超帧率时上游会 400，那时按 PROVIDER_REJECT 落失败，客户能看懂，也有人在日志里能看到原始原因。
@@ -334,7 +430,7 @@ async function portraitPhotoUrls(S, portrait) {
 /** 口播作品发给 HappyWan 的素材：人物（定妆照 + 脸部近照）→ 产品图 → 背景参考图 → 上一段末帧；说话视频单独放 videos（@视频2） */
 async function speechRequestOf(S, engine, sp, { products, scene, relayKey }) {
   const personImgs = sp.per.images || [];
-  const prodImgs = await fallbackImages(S, products, null, null);
+  const prodImgs = sp.noShow ? [] : await fallbackImages(S, products, null, null);
   // 定妆照已经定了背景（和人物、衣服是同一张图），不再另发背景图 / 末帧
   const anchor = sp.per.mode === 'anchor';
   const sceneImgs = !anchor && scene?.key ? [{ url: await S.modelUrl(scene.key), label: '背景参考图' }] : [];
@@ -382,13 +478,31 @@ export function outfitBreakBefore(S, p, seg) {
   return (a[a.length - 1].product?.productId || null) !== (b[0].product?.productId || null);
 }
 
-async function runQc(S, ctx, p, cand, videoFile, dir, person, seg) {  const { duration } = await probe(videoFile);
+/** 出片检查里这几类说明「没换对」：分数直接压到不合格，页面上提醒客户（只提醒，不自动重做；D107） */
+const MUST_FIX = new Set(['smear', 'extra', 'mouth', 'scene', 'person']);
+async function runQc(S, ctx, p, cand, videoFile, dir, person, seg) {
+  const { duration } = await probe(videoFile);
   const frames = [];
-  for (const [i, r] of [0.12, 0.38, 0.62, 0.9].entries()) {
+  const sb = S.project(p.id).storyboard || {};
+  const speaking = speechByModel(S, p);
+  const voiceover = speaking && (voiceoverWork(S, S.project(p.id)) || speakerOf(sb, seg, { videoType: p.settings?.videoType }) === 'off');
+  const noShow = speaking && sb.speechSeg?.[seg.id]?.productShown === false;
+  for (const [i, r] of [0.12, 0.38, 0.62, 0.9, ...(speaking ? [0.985] : [])].entries()) {
     const f = await extractFrame(videoFile, duration * r, join(dir, `qc_${cand.id}_${i}.jpg`), { width: 720 });
     frames.push({ url: await toDataUrl(f, { maxEdge: 1024 }), label: `生成视频第 ${i + 1} 帧（${(duration * r).toFixed(1)} 秒）` });
   }
-  const prods = (await productRefs(S, p, dir, 3, seg)).map((x, i) => ({ ...x, label: `产品参考图${i + 1}${x.productName ? `（${x.productName}）` : ''}` }));
+  // 原视频同样位置的画面：衣服、动作、标志物都要和它比（以前只有人物照片可比，照片里穿的不一样也被判成没换对）
+  const origs = [];
+  if (speaking && seg.kind !== 'tail' && sb.source?.storageKey) {
+    try {
+      const src = await S.localCopy(sb.source.storageKey, dir);
+      for (const [i, r] of [0.12, 0.5, 0.9].entries()) {
+        const f = await extractFrame(src, Number(seg.start) + (Number(seg.end) - Number(seg.start)) * r, join(dir, `qc_${cand.id}_o${i}.jpg`), { width: 540 });
+        origs.push({ url: await toDataUrl(f, { maxEdge: 720 }), label: `原视频的画面 ${i + 1}` });
+      }
+    } catch (e) { ctx.warn(`检查时没取到原视频画面：${e.message}`); }
+  }
+  const prods = (noShow ? [] : await productRefs(S, p, dir, 3, seg)).map((x, i) => ({ ...x, label: `产品参考图${i + 1}${x.productName ? `（${x.productName}）` : ''}` }));
   const plan = segmentLookPlan(S, p, seg);
   const segProds = segmentProducts(S, p, seg);
   const persons = [];
@@ -400,10 +514,42 @@ async function runQc(S, ctx, p, cand, videoFile, dir, person, seg) {  const { du
     ...(p.storyboard?.timeline?.custom ? subsInSegment(sc0?.lines, seg).map((x) => x.text) : []),
   ] : [];
   const qc = await S.llm(ctx, 'qc', { productName: segmentProductName(S, p, seg) || p.product?.name || '产品', immutable: plan ? mergeImmutable(segProds) : p.product?.immutable, hasPerson: persons.length > 0, hasProduct: prods.length > 0,
-    noProduct: !!plan && plan.every((x) => x.productIdx == null), before: !!plan && plan.every((x) => x.before), keepOutfit: !plan && !prods.length && !p.product?.name, lookNote: plan && plan.length > 1 ? lookNoteOf(plan, segProds) : '', maskUsed: cand.mask && cand.mask !== 'none', textMode: tmode, expectTexts }, {
-    vision: true, model: S.cfg.vision.qcModel, images: [...prods, ...persons, ...frames], meta: { candidateId: cand.id, maskBarsDrawn: cand._maskBarsDrawn, hasPerson: persons.length > 0 }, label: `第 ${seg.idx + 1} 段检查`,
+    noProduct: !!plan && plan.every((x) => x.productIdx == null), before: !!plan && plan.every((x) => x.before), keepOutfit: !plan && !prods.length && !p.product?.name, lookNote: plan && plan.length > 1 ? lookNoteOf(plan, segProds) : '', maskUsed: cand.mask && cand.mask !== 'none', textMode: tmode, expectTexts, noShow, voiceover, hasOrig: origs.length > 0,
+    sceneChange: speaking && origs.length > 0 && sceneModeOf(S, p) === 'similar' && !sceneAsset(S, p) }, {
+    vision: true, model: S.cfg.vision.qcModel, images: [...prods, ...persons, ...origs, ...frames], meta: { candidateId: cand.id, maskBarsDrawn: cand._maskBarsDrawn, hasPerson: persons.length > 0 }, label: `第 ${seg.idx + 1} 段检查`,
   });
-  return { ...qc, score: qcScore(qc) };
+  const checked = await confirmMustFix(S, ctx, qc, { frames, origs, persons, n: seg.idx + 1 });
+  return { ...checked, score: mustFixOf(checked).length ? Math.min(qcScore(checked), 0.6) : qcScore(checked) };
+}
+const mustFixOf = (qc) => (Array.isArray(qc?.issues) ? qc.issues : []).filter((x) => x && MUST_FIX.has(x.type) && x.severity === 'high');
+/**
+ * 「没换对」的问题单独复核一次（2026-12-26 真机：国风第 1 段背景明明换成了钟楼，检查却说「金色雕像还在」——
+ * 原片画面和生成画面一起看，模型把原片那张当成了生成的第 1 帧）。复核时新视频的画面排在前面，先说清楚看到了什么再判断；
+ * 复核说不成立的去掉，拿不准或复核没做成的照样保留（宁可多提醒，不漏）。
+ */
+export async function confirmMustFix(S, ctx, qc, { frames = [], origs = [], persons = [], n = 1 } = {}) {
+  const must = mustFixOf(qc);
+  if (!must.length || !frames.length) return qc;
+  const orig = must.some((x) => x.type === 'scene' || x.type === 'person') ? origs.slice(0, 2) : []; // 两张：只给一张时碰上转场或虚化，会看不出是同一个地方
+  const model = must.some((x) => x.type === 'person') ? persons.slice(0, 1) : [];
+  let items = [];
+  try {
+    const r = await S.llm(ctx, 'qcConfirm', { issues: must.map((x) => ({ type: x.type, issue: String(x.issue || '') })), frames: frames.length, origs: orig.length, hasModel: model.length > 0 }, {
+      vision: true, model: S.cfg.vision.qcModel, label: `第 ${n} 段复核`,
+      images: [...frames.map((f, i) => ({ url: f.url, label: `图${i + 1}：新视频` })), ...orig.map((f, i) => ({ url: f.url, label: `图${frames.length + 1 + i}：原视频（只用来对照）` })), ...model.map((f) => ({ url: f.url, label: `图${frames.length + orig.length + 1}：模特照片（只用来对照）` }))],
+    });
+    items = Array.isArray(r?.items) ? r.items : [];
+  } catch (e) {
+    if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP) throw e;
+    ctx.warn(`第 ${n} 段的问题没复核成，先照原样提醒：${e.message}`);
+    return qc;
+  }
+  const wrong = new Set(must.filter((x, i) => items.find((k) => Number(k?.no) === i + 1)?.real === false));
+  if (!wrong.size) return qc;
+  ctx.log(`第 ${n} 段复核：${[...wrong].map((x) => x.issue).join('；')}——看错了，去掉`);
+  const issues = qc.issues.filter((x) => !wrong.has(x));
+  const clean = !issues.some((x) => x?.severity === 'high');
+  return { ...qc, issues, ...(clean ? { hardFail: false, summary: issues.length ? qc.summary : '检查通过' } : {}), ...([...wrong].some((x) => x.type === 'person') && !mustFixOf({ issues }).some((x) => x.type === 'person') ? { faceScore: Math.max(qc.faceScore ?? 0, 0.85) } : {}) };
 }
 
 // —— 配音轨 / 对口型 / 每段配声 ——
@@ -439,7 +585,8 @@ export async function postprocessCandidate(S, ctx, p, seg, cand, dir) {
   const sc = latestScript(S, p.id);
   const vh = segVoiceHash(sc, seg);
   // 口播作品：人物已经在画面里用原片的声音（或参考配音的音色）把话说了，不再对口型、不再配配音，试看就是这一版本身
-  if (speechByModel(S, p)) {
+  const muted = voiceoverWork(S, S.project(p.id)); // 画外旁白：视频里没有声音，试看配上系统配音，不对口型
+  if (speechByModel(S, p) && !muted) {
     setCand(S, cand.id, { lipsync_key: null, preview_key: cand.video_key, voice_hash: vh });
     return { lipKey: null, previewKey: cand.video_key, voiceHash: vh };
   }
@@ -448,7 +595,8 @@ export async function postprocessCandidate(S, ctx, p, seg, cand, dir) {
   if (track) slice = await sliceAudio(track.file, seg.start, seg.duration, join(dir, `slice_${cand.id}.m4a`));
   const base = cand.video_key.replace(/\.mp4$/, '');
   let lipKey = null;
-  const lip = S.providers.lipsync;
+  // 画外旁白：人物本来就不开口，不能对口型（对了嘴就动起来了）
+  const lip = muted || speakerOf(p.storyboard, seg, { videoType: p.settings?.videoType }) === 'off' ? { enabled: false } : S.providers.lipsync;
   // 同一版画面 + 同一份配音已经对过口型（扣过费、文件已存）：重试时直接复用，不再对、不再扣
   const lipDone = `${base}_lip_${vh}.mp4`;
   if (lip.enabled && seg.has_face && slice && await S.storage.exists(lipDone).catch(() => false)) lipKey = lipDone;
@@ -519,7 +667,9 @@ async function speechAudioCheck(S, ctx, p, seg, videoKey, localFile, speech, qc)
   }
   const heard = (r.sentences || []).map((x) => x.text).join('');
   const d = speechDiff(speech.text, heard);
-  const check = { expect: speech.text, heard, ...d };
+  // 字级时间留给成片的字幕：说到哪句出哪句（D107）
+  const words = (r.sentences || []).flatMap((x) => x.words || []).filter((w) => w && Number.isFinite(Number(w.s)) && Number.isFinite(Number(w.e))).map((w) => ({ w: String(w.w || ''), s: Math.round(w.s * 100) / 100, e: Math.round(w.e * 100) / 100 }));
+  const check = { expect: speech.text, heard, ...d, ...(words.length ? { words } : {}) };
   if (d.ok) { ctx.log(`第 ${seg.idx + 1} 段口播核对通过（差 ${Math.round(d.cer * 100)}%）`); return { ...qc, speech: check }; }
   const why = d.ratio > 1.3 ? '多说了' : d.ratio < 0.7 ? '漏说了' : '说错的字比较多';
   const issue = `口播和稿子对不上（${why}，差 ${Math.round(d.cer * 100)}%）：应说「${speech.text.slice(0, 40)}」，听到「${heard.slice(0, 40)}」`;
@@ -677,9 +827,9 @@ async function speechVoiceRef(S, ctx, p, seg, speech, dir) {
 }
 
 /** 片尾续拍的提示词（固定模板；不用否定句，D83）：从首帧往后自然延续，只做原地小动作；字幕 / 花字照首帧的样式 */
-export function tailPrompt({ subs = [], textMode = 'overlay', speech = '' } = {}) {
+export function tailPrompt({ subs = [], textMode = 'overlay', speech = '', voiceover = false } = {}) {
   // 无字版（plan）：字由系统加，续拍这截画面里也不能有字（12-20 线上：片尾续拍自己画了大字幕）
-  if (speech) return `画面从首帧自然延续：人物保持首帧的姿态和神态，对着镜头把口播稿说完："${speech}"${textMode === 'plan' ? '。画面里只有人物、手里的产品和背景，不加任何字幕、花字、标签、箭头和贴纸。' : '，若有字幕和花字，根据口播稿的内容同步更改字幕和花字，不要乱码。'}镜头固定，背景、服装和产品外观与首帧一致。`;
+  if (speech) return `画面从首帧自然延续：人物保持首帧的姿态和神态，${voiceover ? '嘴唇自然闭合，画外的旁白把这段话念完：' : '对着镜头把口播稿说完：'}"${speech}"${textMode === 'plan' ? '。画面里只有人物、手里的产品和背景，不加任何字幕、花字、标签、箭头和贴纸。' : '，若有字幕和花字，根据口播稿的内容同步更改字幕和花字，不要乱码。'}镜头固定，背景、服装和产品外观与首帧一致。`;
   const lines = ['画面从首帧自然延续：人物在原地保持当前姿态，只做轻微自然的小动作（眨眼、微笑、轻微点头、手部小幅调整、对着镜头自然说话），镜头固定，背景、服装和产品外观与首帧一致，动作幅度小。'];
   if (textMode === 'model') lines.push(`文字：${modelTextPrompt([], { subs, styleRef: '首帧' })}`);
   else lines.push('全片画幅保持干净，画面上缘、中部与下缘均为连续场景延伸，纯实拍质感。');
@@ -798,7 +948,7 @@ function renderWholeOutfit(S, ctx, p, seg, dir, opts) {
     build: async () => {
       const req = await wholeOutfitRequest(S, p, seg);
       // 参考视频先擦掉原片标题（合成时系统会照原样加回去，不擦就两行字叠在一起）
-      const videoKey = await ensureCleanClip(S, p, seg, dir);
+      const videoKey = await ensureCleanClip(S, ctx, p, seg);
       return { prompt: [req.prompt, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n'), images: req.images, note: `${req.images.length} 张定妆照`, videoKey, record: { refKey: videoKey } };
     },
     refine: S.cfg.video.outfitFix === false ? null : (x) => refineOutfit(S, ctx, p, seg, dir, { ...x, resolution: opts.resolution }),
@@ -933,9 +1083,10 @@ async function renderTailSegment(S, ctx, p, seg, dir, { resolution, quality, fai
   const subs = subsInSegment(latestScript(S, p.id)?.lines, seg);
   // 口播作品：续拍这一截也让人物开口说它那几句（没有参考视频，声音只能靠模型延续首帧的人）
   let speech = null;
-  if (speechByModel(S, pp)) { try { speech = speechOfSegment(S, p, seg); } catch (e) { fail(e.message); throw e; } }
+  const muted = voiceoverWork(S, pp);
+  if (speechByModel(S, pp) && !muted) { try { speech = speechOfSegment(S, p, seg); } catch (e) { fail(e.message); throw e; } }
   const reading = speech?.text && !st.candId ? await speechReadingLine(S, ctx, seg, speech.text, st, save) : (st.reading?.[sha(speech?.text || '')] || '');
-  const prompt = [tailPrompt({ subs, textMode: tmode, speech: speech?.text || '' }), reading, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n');
+  const prompt = [tailPrompt({ subs, textMode: tmode, speech: speech?.text || '', voiceover: muted || speakerOf(pp.storyboard, seg, { videoType: pp.settings?.videoType }) === 'off' }), reading, seg.extra_prompt ? `补充要求：${seg.extra_prompt}` : ''].filter(Boolean).join('\n');
   // 1. 提交（同一轮只提交一次：让出 worker 再回来接着轮询）
   if (!st.candId) {
     // 全部暂停：还没提交的片尾续拍也停住（12-20 线上：暂停后片尾续拍照样提交了）
@@ -1077,23 +1228,40 @@ export function renderSegmentHandler(S) {
         const relay = relayKey ? { url: await S.dataUrlOfKey(relayKey, dir), label: '上一段末帧' } : null;
         // 这一段要说的话（口播作品）：按句子开口时间归段；生成时长至少要够把这些话说完
         let speech = null;
-        if (speechMode) { try { speech = speechOfSegment(S, p, seg); } catch (e) { fail(e.message); throw e; } }
+        // 画外旁白（D107）：旁白由系统配音，这一段只要画面，不让视频模型念
+        const mute = speechMode && voiceoverWork(S, S.project(p.id));
+        if (mute) speech = { text: '', lines: [], end: seg.end };
+        else if (speechMode) { try { speech = speechOfSegment(S, p, seg); } catch (e) { fail(e.message); throw e; } }
         // 参考窗口（短段，见 analyze.refWindow）：按窗口长度生成，出片后剪回这一段
         const winLen = seg.ref_start != null && seg.ref_end != null ? seg.ref_end - seg.ref_start : null;
-        const genSec = speech?.text ? Math.max(seg.duration, speech.end - seg.start + 0.3) : (winLen || seg.duration);
+        // 旁白作品：两头要重做叠化的，各多生成半个叠化的长度
+        const genSec = speech?.text ? Math.max(seg.duration, speech.end - seg.start + 0.3)
+          : mute && !(winLen > seg.duration) ? Math.max(S.cfg.video?.minGenSec ?? 2, shotGenSec(S.project(p.id).storyboard, S.db.all('SELECT id, start, end, kind FROM segments WHERE project_id=? ORDER BY idx', p.id), seg)) : (winLen || seg.duration);
         // 口播作品（D95，照 12-19 珠宝口播 v2 / v4 / v5）：每段一次规划字幕花字 / 产品怎么换；全作品一次具体写出相近背景；
         // 换人物有说话视频就把视频当 @视频2，只有照片先出一张定妆照当 @图片1
         let sp = null;
-        if (speechMode && speech?.text && (engine0.name === 'happywan' || S.cfg.providerMode === 'mock')) {
+        if (speechMode && (speech?.text || mute) && (engine0.name === 'happywan' || S.cfg.providerMode === 'mock')) {
           const prod = (lookPlan ? segmentProducts(S, p, seg)[0] : null) || (p.product?.name ? p.product : null);
-          const plan = await speechSegPlan(S, ctx, p, seg, speech.text, dir, { product: prod });
           const sceneMode = sceneModeOf(S, S.project(p.id));
-          const sceneText = !scene && sceneMode === 'similar' ? await speechScene(S, ctx, p, dir) : '';
-          const per = await speechPersonRefs(S, ctx, p, seg, dir, { product: prod, plan, scene: sceneText });
-          sp = { prod, plan, sceneMode, sceneText, per };
+          const scJob = !scene && sceneMode === 'similar' ? speechScene(S, ctx, p, dir) : Promise.resolve({ scene: '', parts: [] }); // 和段规划一起起头，不排队
+          scJob.catch(() => {});
+          const plan = await speechSegPlan(S, ctx, p, seg, speech.text, dir, { product: prod, mute });
+          // 原片这一段没在展示商品：新片这一段也不加（D107；12-25 护肤那条，扩音器、空着的手都被换成了产品）
+          const noShow = plan.productShown === false;
+          // 已经提交、只是来查进度的：不再重复说一遍
+          const fresh = !S.db.get("SELECT id FROM candidates WHERE segment_id=? AND status='running'", seg.id);
+          if (fresh && noShow && prod?.name) ctx.log(`第 ${n} 段原片没有展示产品，这一段的画面里也不加「${prod.name}」`);
+          const shown = noShow ? null : prod;
+          const sc = await scJob;
+          const scenes = segScenes(sc.parts, seg.ref_start ?? seg.start, seg.ref_end ?? seg.end);
+          const sceneText = scenes[0]?.scene || sc.scene || '';
+          const voiceover = mute || speakerOf(S.project(p.id).storyboard, seg, { videoType: S.project(p.id).settings?.videoType }) === 'off';
+          if (fresh && voiceover) ctx.log(`第 ${n} 段是画外旁白：人物不开口`);
+          const per = await speechPersonRefs(S, ctx, p, seg, dir, { product: shown, plan, scene: sceneText, scenes, voiceover, shotwise: mute });
+          sp = { prod: shown, noShow, plan, sceneMode, sceneText, scenes, voiceover, per };
         }
         // 声音：客户选了配音 → 这段配音当音色参考（@音频1）；人物有说话视频 → 视频里的声音当音色参考；都没有 → 照原视频的声音
-        const voiceRefUrl = speech?.text && voiceChosen(S.project(p.id)) ? await speechVoiceRef(S, ctx, p, seg, speech, dir) : (sp?.per?.voiceUrl || null);
+        const voiceRefUrl = speech?.text && voiceChosen(S.project(p.id)) ? await speechVoiceRef(S, ctx, p, seg, speech, dir) : mute ? null : (sp?.per?.voiceUrl || null);
 
         for (;;) {
           ctx.checkCancel();
@@ -1113,7 +1281,7 @@ export function renderSegmentHandler(S) {
               const mask = MASK_LEVELS[st.maskLevel];
               const baseRefKey = await ensureMaskedClip(S, ctx, p, seg, mask, dir);
               // 参考视频帧率必须 ≤60（Seedance 2.5 硬限制），否则 400 InvalidParameter
-              const refKey = await ensureModelSafeClip(S, ctx, p, seg, baseRefKey, dir);
+              const refKey = await ensureModelSafeClip(S, ctx, p, seg, mute ? await muteClip(S, ctx, seg, baseRefKey, dir, genSec) : baseRefKey, dir);
               const videoUrl = await S.modelUrl(refKey);
               // 主引擎吃 dataURL；被真人拒收改投 HappyWan 后参考图要换成公网可访问地址（否则 HappyWan 拉不到图）
               // HappyWan（兜底改投的，或口播作品直接用的）要公网地址
@@ -1138,14 +1306,14 @@ export function renderSegmentHandler(S) {
               // 有背景参考图时以图为准，@场景 认出来的那句文字描述不再重复写（两边说法不一样会打架）
               const extraTxt = [S.project(p.id).settings.extraAll, scene ? '' : S.project(p.id).settings.sceneNote, seg.extra_prompt].filter(Boolean).join('；');
               const draft = spReq
-                ? [speechPrompt({ text: speechArg.text, voiceRef: speechArg.voiceRef, person: sp.per, product: sp.prod ? { name: sp.prod.name, parts: sp.prod.immutable?.other || '' } : null, plan: sp.plan, scene: sp.sceneText, sceneLabel: spReq.sceneLabel, sceneMode: sp.sceneMode, productLabels: spReq.productLabels, genSec, refSec: clipLen, plain: textModeOf(S, S.project(p.id)) === 'plan', times: speechTimesOf(speech) }),
+                ? [speechPrompt({ text: speechArg?.text || '', voiceRef: speechArg?.voiceRef || '', person: sp.per, product: sp.prod ? { name: sp.prod.name, parts: sp.prod.immutable?.other || '' } : null, plan: sp.plan, scene: sp.sceneText, sceneLabel: spReq.sceneLabel, sceneMode: sp.sceneMode, productLabels: spReq.productLabels, genSec, refSec: clipLen, plain: textModeOf(S, S.project(p.id)) === 'plan', times: speechTimesOf(speech), voiceover: sp.voiceover, scenes: (sp.scenes || []).map((x) => ({ ...x, label: sp.per.sceneImage?.[x.k] != null ? engine.refLabel(sp.per.sceneImage[x.k]) : '' })) }),
                   spReq.relayLabel ? `${spReq.relayLabel}是上一段的最后一帧，画面从${spReq.relayLabel}的人物姿态和画面状态自然开始。` : '',
                   extraTxt ? `补充要求：${extraTxt}` : ''].filter(Boolean).join('\n')
                 : buildPrompt({ ...promptArgs, extraPrompt: extraTxt, textMode: textModeOf(S, S.project(p.id)), segTexts: textsInSegment(S.project(p.id).settings.textContract || [], seg), segSubs: S.project(p.id).storyboard?.timeline?.custom ? subsInSegment(latestScript(S, p.id)?.lines, seg) : null, sceneMode: sceneModeOf(S, S.project(p.id)), speech: speechArg });
               // 口播模板按用户的写法原样提交，不交给 skill 改写（12-18 真机：改写后加了「口型不变」、标题没了、各段字幕样式不一样）；
               // 只在后面加读音提示。VIDEO_PROMPT_OPTIMIZE_SPEECH=on 可以重新打开（口播稿原文 / 音色参考被改就退回模板）
-              const mustKeep = speechArg ? [speechArg.text, ...(speechArg.voiceRef ? [`人物音色参考${speechArg.voiceRef}`] : [])] : [];
-              const { prompt: prompt0, opt: promptOpt } = speechArg && !S.cfg.videoPrompt?.optimizeSpeech
+              const mustKeep = speechArg ? [speechArg.text, ...(speechArg.voiceRef ? [`${sp?.voiceover ? '旁白' : '人物'}音色参考${speechArg.voiceRef}`] : [])] : [];
+              const { prompt: prompt0, opt: promptOpt } = (speechArg || (spReq && mute)) && !S.cfg.videoPrompt?.optimizeSpeech
                 ? { prompt: draft, opt: { skipped: 'speech-template' } }
                 : await optimizeVideoPrompt(S, ctx, { engine, draft, roles: imageRolesOf(promptArgs), segIdx: seg.idx, st, save, mustKeep });
               // 口播读音提示（拼音）：放在优化之后，优化器改不到
@@ -1416,6 +1584,8 @@ export function renderHandler(S) {
       const textContract = ctx.step('textContract', async () => {
         const texts = p.storyboard.texts || [];
         if (!texts.length) { S.patchSettings(p.id, { textContract: [] }); return 0; }
+        // 无字版（AI 改写的口播也走，D107）：字由每段的字幕规划决定，不用再花钱逐处改写
+        if (textModeOf(S, p) === 'plan' && !p.storyboard?.timeline?.custom) { S.patchSettings(p.id, { textContract: [] }); return 0; }
         // 2026-12-17：只换口播稿、没有产品 → 标题/花字一律照抄原文（不交给 AI 换说法），原字幕删掉（按新稿子出字幕）
         if (p.storyboard?.timeline?.custom && !p.product?.name && !lookedProductNames(S, p).length) {
           const items = normalizeContract(texts, { items: texts.map((t) => ({ id: t.id, action: t.style === '字幕' ? 'delete' : 'keep', text: t.text })) });
@@ -1448,7 +1618,8 @@ export function renderHandler(S) {
       // 2026-12-18 同时生成：第 1 个还没好的段先单独做（定下新背景），其余段一起提交、不再一段等一段；
       // 背景要换成相近场景（没给背景图）时，各段拿第 1 段的画面当背景参考图，背景才一致。SEGMENT_PARALLEL=off 退回逐段接力。
       const par = S.cfg.video.parallel !== false && all.length > 1;
-      const needAnchor = !sceneAsset(S, p) && sceneModeOf(S, p) === 'similar';
+      // 画外旁白按镜头分段：每段照自己的定妆照，背景早就定好了，不用等第 1 段，全部一起做
+      const needAnchor = !sceneAsset(S, p) && sceneModeOf(S, p) === 'similar' && !voiceoverWork(S, p);
       let anchorKey = null;
       const isDone = (x) => ['preview_ready', 'needs_review'].includes(x.status) && x.chosen_candidate_id;
       const batch = [];

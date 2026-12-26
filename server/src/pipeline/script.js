@@ -117,10 +117,13 @@ export function scriptHandler(S) {
         const looked = lookedProductNames(S, p);
         if (looked.length > 1) extra.push(`这是一条变装视频，先后展示客户的 ${looked.length} 件产品：${looked.join('、')}，口播可以分别点到`);
         const briefWithMaterials = [p.brief, ...extra].filter(Boolean).join('\n');
-        data = await S.llm(ctx, 'script', { industry: p.industry, goal: p.goal, brief: briefWithMaterials, productName: p.product?.name || '产品', sellingPoints: p.product?.sellingPoints, immutable: p.product?.immutable, sentences, analysis: p.storyboard.analysis, tabooWords, retryNote }, { model: S.cfg.llm.models.script, meta: { productName: p.product?.name }, label: '改写文案' });
+        // 没有产品（只换人、换文案）：不能让 AI 对着字面上的「产品」两个字编卖点（D107）
+        const noProduct = !p.product?.name && !p.product?.assetIds?.length && !looked.length;
+        const voiceover = (p.settings?.videoType || '') === 'voice' || p.storyboard?.speaker?.talking === false;
+        data = await S.llm(ctx, 'script', { industry: p.industry, goal: p.goal, brief: briefWithMaterials, productName: p.product?.name || '产品', sellingPoints: p.product?.sellingPoints, immutable: p.product?.immutable, sentences, analysis: p.storyboard.analysis, tabooWords, retryNote, noProduct, voiceover, onscreen: noProduct ? (p.storyboard?.overlays?.said || []).map((x) => x.text).slice(0, 40) : [] }, { model: S.cfg.llm.models.script, meta: { productName: p.product?.name }, label: '改写文案' });
         lines = normalizeLines(data, sentences);
         problems = await checkScript(lines, sentences, S.providers.moderation, { tabooWords });
-        if ((data?.fogg?.covered ?? 2) < 2) problems.push({ index: -1, kind: 'fogg', text: '福格模型只覆盖了 1 个维度，请至少覆盖动机/能力/提示中的 2 个' });
+        if (!noProduct && (data?.fogg?.covered ?? 2) < 2) problems.push({ index: -1, kind: 'fogg', text: '福格模型只覆盖了 1 个维度，请至少覆盖动机/能力/提示中的 2 个' });
         if (!problems.length) break;
         retryNote = problems.map((x) => x.text).join('\n');
         ctx.warn(`口播检查未通过：${problems.map((x) => x.text).join('；')}`);

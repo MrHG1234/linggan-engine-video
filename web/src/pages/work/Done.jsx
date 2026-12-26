@@ -182,8 +182,15 @@ export default function Done({ p, reload }) {
     <div className="done3">
       <div className="done3-head">
         <div>
-          <div className="h2" style={{ fontSize: 24 }}>成片好了，可以下载了</div>
+          <div className="h2" style={{ fontSize: 24 }}>{r.checks?.length ? '成片做好了，有几处可能没换好' : '成片好了，可以下载了'}</div>
           <div className="muted sm" style={{ marginTop: 4 }}>这条已自动保存在「我的作品」，随时能回来看。</div>
+          {r.checks?.length > 0 && (
+            <div className="sm" role="status" style={{ marginTop: 10, padding: '10px 14px', borderRadius: 12, background: 'rgba(255,200,92,.08)', border: '1px solid rgba(255,200,92,.35)', lineHeight: 1.7 }}>
+              <b>发布前先看一眼这几处：</b>
+              <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{r.checks.map((x) => <li key={x}>{x}</li>)}</ul>
+              <div className="xs faint" style={{ marginTop: 4 }}>自动检查也会看错，以你看到的为准；确实没换好，可以在下面单独重做那一段。</div>
+            </div>
+          )}
         </div>
         <div className="row gap-2" style={{ marginLeft: 'auto' }}>
           {r.localSaved && <span className="row gap-1 sm" style={{ color: 'var(--green)' }}><HardDriveDownload size={15} />已存到本地</span>}

@@ -231,7 +231,7 @@ test('P1-5：POST /api/works/from-link 新建作品并选中这条链接（ready
 // ———————————————— P1-6 视频类型自选 ————————————————
 
 test('P1-6：normalizeVideoType 枚举校验', () => {
-  assert.deepEqual(VIDEO_TYPES, ['', 'outfit', 'talk', 'product']);
+  assert.deepEqual(VIDEO_TYPES, ['', 'outfit', 'talk', 'voice', 'product']);
   for (const v of VIDEO_TYPES) assert.equal(normalizeVideoType(v), v);
   assert.equal(normalizeVideoType(undefined), '');
   assert.equal(normalizeVideoType(null), '');

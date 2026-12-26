@@ -4,6 +4,7 @@
 //   - 过短：看原视频时按句截取原片前段，只做这一段；
 //   - 用客户稿子的作品，字幕和花字交给视频模型按原片样式画（textMode='model'）。
 import { id as newId, now, j } from '../db/index.js';
+import { voiceoverOf } from './video-type.js';
 import { TIMING, splitScript, estimateSec, placeLines, planTimeline, tailChunks, speechCutPoint } from '@lj/shared';
 
 /** 客户在一句话里 @ 的口播稿（第一篇；本账号、没删的）；没有返回 null */
@@ -44,6 +45,58 @@ export function talkingHead(sb) {
   if (!(total > 0)) return false;
   const face = shots.filter((x) => x.vision?.faceVisible === true || /口播/.test(String(x.vision?.shotType || ''))).reduce((a, x) => a + dur(x), 0);
   return face / total >= 0.5;
+}
+
+/** 人物不开口的作品：声音走系统配音，画面仍然照原片的人生成 */
+export const voiceoverWork = (S, p) => speechByModel(S, p) && voiceoverOf(p?.storyboard, p?.settings, S?.cfg);
+
+/**
+ * 画外旁白按镜头分段（D107）：一段只有一个镜头，模型只做一件事，换得最准；没换好也只重做这几秒。
+ * 太短的镜头（< minSec）和后面的并在一起；太长的平均拆开。叠化处的参考画面只取没混在一起的部分（refStart / refEnd），
+ * 叠化由合成时重新做（见 dissolveSeams）。
+ */
+export function planShotChunks(shots = [], total = 0, { minSec = 2.5, maxSec = 15 } = {}) {
+  const list = [...(shots || [])].filter((x) => x.end - x.start > 0.01).sort((a, b) => a.start - b.start);
+  const out = [];
+  let cur = null;
+  for (const s of list) {
+    if (cur && (cur.end - cur.start >= minSec || s.end - cur.start > maxSec)) { out.push(cur); cur = null; }
+    if (cur) { cur.end = s.end; cur.shotIndexes.push(s.index); } else cur = { start: s.start, end: s.end, shotIndexes: [s.index] };
+  }
+  if (cur) {
+    const last = out.at(-1);
+    if (last && cur.end - cur.start < minSec && cur.end - last.start <= maxSec) { last.end = cur.end; last.shotIndexes.push(...cur.shotIndexes); } else out.push(cur);
+  }
+  if (out.length && total > 0) out.at(-1).end = Math.max(out.at(-1).end, total);
+  const r3 = (x) => Math.round(x * 1000) / 1000;
+  const cut = out.flatMap((x) => {
+    const d = x.end - x.start, n = Math.max(1, Math.ceil(d / maxSec - 1e-6));
+    return Array.from({ length: n }, (_, i) => ({ ...x, start: r3(x.start + (d / n) * i), end: r3(x.start + (d / n) * (i + 1)) }));
+  });
+  const fadeAt = (t) => list.find((s) => s.fade && Math.abs(s.start - t) < 0.05)?.fade || null;
+  return cut.map((x) => {
+    const a = fadeAt(x.start), b = fadeAt(x.end);
+    // 叠化的外侧几帧混得很淡，留着；中间六成混得厉害的去掉
+    const from = a ? r3(x.start + (a[1] - a[0]) * 0.3) : x.start, to = b ? r3(x.end - (b[1] - b[0]) * 0.3) : x.end;
+    const keep = (a || b) && to - from >= 1;
+    return { ...x, duration: r3(x.end - x.start), ...(keep ? { refStart: from, refEnd: to } : {}) };
+  });
+}
+/** 相邻两段之间要不要重做叠化：返回每个接缝的秒数（0 = 照原片硬切） */
+export function dissolveSeams(sb, segs = []) {
+  const shots = sb?.shots || [];
+  return segs.slice(1).map((s, i) => {
+    if (s.kind === 'tail') return 0;
+    const f = shots.find((x) => x.fade && Math.abs(Number(x.start) - Number(s.start)) < 0.05)?.fade;
+    if (!f) return 0;
+    const d = (x) => Number(x.end) - Number(x.start);
+    return Math.round(Math.max(0.2, Math.min(0.5, (f[1] - f[0]) * 0.5, d(segs[i]) / 3, d(s) / 3)) * 100) / 100;
+  });
+}
+/** 这一段要生成多长：自己的时长 + 两头叠化各多出来的一半 */
+export function shotGenSec(sb, segs = [], seg) {
+  const i = segs.findIndex((x) => x.id === seg.id), k = dissolveSeams(sb, segs);
+  return Math.round((Number(seg.end) - Number(seg.start) + (k[i - 1] || 0) / 2 + (k[i] || 0) / 2) * 1000) / 1000;
 }
 
 /** 客户选了配音（@声音 / @人物带出的复刻声音）：拿配音当音色参考；没选就照原视频的声音 */

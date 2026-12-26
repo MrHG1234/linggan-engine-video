@@ -91,7 +91,7 @@ test('D95-4：口播提示词（说话视频当 @视频2 + 视频里的声音当
   assert.match(t, /产品标签：@视频1里产品旁边的那块产品标签整个换掉，原来的品牌名、原产品名和小产品图标都不要，只留一行「满钻复古珠宝套装」/);
   assert.match(t, /红色手绘箭头照@视频1出现，指向手镯。\n画面里只出现上面这些字。/);
   assert.doesNotMatch(t, /升级/, '去掉的花字不写进去');
-  assert.match(t, /背景：换成和@视频1近似的场景——明亮的现代办公室休息区；空间布局、墙面、主色调、明暗、灯光和背景虚化程度都和@视频1一样，只换上面说的几处小细节/);
+  assert.match(t, /背景：换成和@视频1近似的场景——明亮的现代办公室休息区；空间纵深、主色调、明暗、灯光和背景虚化程度跟@视频1接近，画面里显眼的东西以这里写的为准，看得出是另一个地方/);
 });
 
 test('D95-5：口播提示词（只有照片 → 定妆照 @图片1 + 脸部近照 @图片2）——v4 的结构；没换人物不写人物', () => {
@@ -103,7 +103,7 @@ test('D95-5：口播提示词（只有照片 → 定妆照 @图片1 + 脸部近�
   const none = speechPrompt({ text, person: { mode: 'none' }, product: null, plan: { subs: [] }, sceneMode: 'keep' });
   assert.doesNotMatch(none, /人物：|产品：|字幕和花字：|背景：/);
   const a = speechAnchorPrompt({ clothes: '米白色粗针织毛衣', product: { name: '满钻复古珠宝套装', oldProduct: '精华液瓶子' }, scene: '明亮的现代办公室休息区' });
-  assert.match(a, /图1、图2是同一位模特本人/); assert.match(a, /衣服（米白色粗针织毛衣）都照图3；图3里被灰块挡住的脸不采用/); assert.match(a, /精华液瓶子换成图4里的满钻复古珠宝套装/);
+  assert.match(a, /图1、图2是同一位模特本人/); assert.match(a, /衣服（米白色粗针织毛衣）都照图3；图3里人物的头被灰块挡住了，脸和头发按图1、图2画/); assert.match(a, /精华液瓶子换成图4里的满钻复古珠宝套装/);
 });
 
 test('D95-6：HappyWan 一次发两段参考视频（原片 @视频1 + 说话视频 @视频2），顺序 视频 → 图片 → 声音', () => {
@@ -159,7 +159,7 @@ test('D95-10：新口播开头被标题花字显示（「哈喽！」）时可�
   const t = speechPrompt({ text: speech, person: { mode: 'talk' }, product: prod, plan: { ...plan, others: [{ orig: '复唯因 5%氨甲环酸抛光精华', kind: '产品标签', style: '白色小字品牌名，黄色大字产品名，左侧带小图标', action: 'replace', text: '满钻复古珠宝套装', from: 0.9, to: 4 }] }, scene: '一间明亮的工作室，背景自然虚化。', sceneMode: 'similar', productLabels: ['@图片1', '@图片2'] });
   assert.match(t, /只留一行「满钻复古珠宝套装」，用@视频1里这块标签上产品名那一行的字样式/);
   assert.doesNotMatch(t, /左侧带小图标/);
-  assert.match(t, /背景自然虚化；空间布局/);
+  assert.match(t, /背景自然虚化；空间纵深/);
 });
 
 test('D96-1：真 ffmpeg：口播接缝做变形过渡——总帧数不变（声音不用挪）；原片本来换镜头的照旧硬切', { skip: !process.env.FFMPEG_PATH }, async () => {

@@ -2,16 +2,16 @@
 import { join } from 'node:path';
 import { readFileSync, copyFileSync } from 'node:fs';
 import { id as newId, now, j } from '../db/index.js';
-import { AppError, ERR, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, markBefore, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
+import { AppError, ERR, fixByCaptions, longestCommonSubstring, planSemanticSegments, planSegments, SEMANTIC_MAX_SEC, SEMANTIC_MIN_SEC, zhLength, outfitPrefilter, pickLookFrames, normalizeLooks, lookSpansOf, snapLooksToCuts, markBefore, calibrateSentences, snapSegmentsToSentences, mergeSpeechChunks, splitLongChunks, trimLooks } from '@lj/shared';
 import { ffmpeg, probe, meanVolume, cutSegment, extractFrame, toDataUrl, regionSamples, detectCuts, audioEnvelope } from '@lj/media';
 import { NonRetryableError, CancelledError } from '../queue/index.js';
 import { collectTexts, normalizeStyleAnchor, textsToMeasure, textRunAround, calibrateTexts } from './texts.js';
 import { recordOverlays, parseOcr } from './text-plan.js';
 import { patchBenchmarkItem, stripAgentItem, ownKey } from './fetch-source.js';
-import { analysisTimeline, talkingHead } from './timeline.js';
+import { analysisTimeline, planShotChunks, talkingHead } from './timeline.js';
 import { isBeatOutfit, MAX_LOOK_IMAGES } from './outfit-whole.js';
 import { planProductChunks } from './product-whole.js';
-import { detectVideoTypeCore, saveVideoTypeAuto, VIDEO_TYPE_LABELS } from './video-type.js';
+import { detectSpeaker, detectVideoTypeCore, judgeVoice, saveVideoTypeAuto, voiceoverOf, VIDEO_TYPE_LABELS } from './video-type.js';
 import { mapLimit } from './parallel.js';
 import { seedFromPrevious, reuseSource, READ_VERSION } from './reuse.js';
 
@@ -170,14 +170,14 @@ export function normalizeTextFrames(out, extras = [], shot = {}) {
 export async function detectLooks(S, ctx, { item, manifestItem, shots, industry, sourceKey, duration, prefix, srcFile = null, videoType = '' }) {
   // P1-6：用户自选类型只是加速提示，不改变最终事实判断（口播 / 换装仍以识别结果为准）：
   //   talk / product → 跳过换装检测（省掉一次看图调用）；outfit → 跳过基于标题的换装预筛，直接进入换装检测；'' → 保持原样。
-  const vt = ['outfit', 'talk', 'product'].includes(videoType) ? videoType : '';
+  const vt = ['outfit', 'talk', 'voice', 'product'].includes(videoType) ? videoType : '';
   // 标题 / 描述：列表里存的和下载时拿到的都算（两边可能不一样，任一边像换装就看）
   const base = { ...(item || {}), ...(manifestItem || {}) };
   const join2 = (k) => [...new Set([item?.[k], manifestItem?.[k]].filter(Boolean))].join(' ');
   const fullItem = { ...base, title: join2('title'), desc: join2('desc') };
   if (!S.cfg.vision.looks) return { detected: false, reason: 'LOOKS_DETECT=off' };
-  if (vt === 'talk' || vt === 'product') {
-    return { detected: false, reason: vt === 'talk' ? '用户选的是出镜口播，跳过换装检测' : '用户选的是商品换物，跳过换装检测', skipped: 'videoType' };
+  if (['talk', 'voice', 'product'].includes(vt)) {
+    return { detected: false, reason: `用户选的是${VIDEO_TYPE_LABELS[vt]}，跳过换装检测`, skipped: 'videoType' };
   }
   const pre = vt === 'outfit' ? { run: true, reason: '用户选的是卡点变装' } : outfitPrefilter({ item: fullItem, shots, industry });
   if (!pre.run) return { detected: false, reason: pre.reason, skipped: 'rule' };
@@ -337,6 +337,17 @@ export function speechVerdict(sentences, durationSec, { hasAudio = true } = {}) 
 }
 
 /**
+ * 听声音的结论（D107）盖过按文字猜的：12-25 国风旁白每秒 2.5 个字、句子像诗，规则和 AI 拆解都当成了配乐，结果不写新文案。
+ * 听出来是说话 → 有口播（只有零碎一两个字的除外）；是唱歌 / 没有人声 → 没有口播。把握不到七成或没听 → 照旧。
+ */
+export function applyVoiceKind(det, vk) {
+  const d = det || { present: false, reason: '没判断' };
+  if (!vk?.voice || !(vk.confidence >= 0.7) || !d.sentences) return d;
+  if (vk.voice === 'speech') return d.present || d.coverage >= 0.15 ? { ...d, present: true, by: 'audio', reason: d.present ? d.reason : `听声音是有人在念（${vk.reason || '不是唱歌'}）` } : d;
+  return { ...d, present: false, by: 'audio', reason: vk.voice === 'song' ? '听声音是唱的歌，不是说话' : '听声音没有清楚的人声' };
+}
+
+/**
  * 规则判定 + AI 拆解复核，合起来决定这条视频有没有口播。
  * AI 说没有 → 没有（AI 看得到语义，能认出「音乐里糊出来的一句话」）；规则说没有 → 也没有。
  * @param {object} det speechVerdict 的结果
@@ -344,6 +355,7 @@ export function speechVerdict(sentences, durationSec, { hasAudio = true } = {}) 
  */
 export function combineSpeech(det, model) {
   const d = det || { present: false, reason: '没判断' };
+  if (d.by === 'audio') return d; // 听过声音了，不再让只看文字的 AI 拆解推翻
   if (model && model.hasSpeech === false) {
     return { present: false, reason: String(model.reason || 'AI 判断这条视频没有人说话').slice(0, 80), by: 'model', rule: d };
   }
@@ -607,11 +619,25 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       const sentences = await ctx.step('asr_cal', async () => calibrateBySilence(S, ctx, sentences0, manifest.sourceKey, await shared.getOrNull(manifest.sourceKey)));
       ctx.log(`识别到 ${sentences.length} 句口播：${sentences.map((s) => s.text).join(' / ').slice(0, 80)}`);
       // 2.1 到底有没有人说话（只有背景音乐的视频也会被 ASR 糊出一句）：先按规则判一次，AI 拆解后再复核
-      const speechDet = speechVerdict(sentences, meta.duration, { hasAudio: meta.hasAudio });
+      //     能听声音的话再听一遍：念的旁白和唱的歌，光看转出来的字分不清（D107；确认页听过的直接用）
+      const known = (j(S.db.get('SELECT item FROM benchmarks WHERE id=?', bm.id)?.item, {}) || {}).videoTypeAuto || {};
+      const voiceKind = sentences.length && meta.hasAudio ? await ctx.step('voice_kind', async () => known.voiceKind || await judgeVoice(S, ctx, { srcFile: await shared.getOrNull(manifest.sourceKey), durationSec: meta.duration, label: '看原视频' })) : null;
+      const speechDet = applyVoiceKind(speechVerdict(sentences, meta.duration, { hasAudio: meta.hasAudio }), voiceKind);
       ctx.log(`口播判断：${speechDet.present ? '有口播' : '没有口播'}（${speechDet.reason}）`);
+      // 有没有口播，最后以谁为准：客户自己的稿子 > 客户选了「画外旁白」（转出来有字就算） > 听声音 / 规则 + AI 拆解
+      const speechResult = (an, v) => (timeline ? { present: true, reason: '用你自己的口播稿', by: 'custom' }
+        : v?.key === 'voice' && sentences.length ? { ...speechDet, present: true, by: 'type', reason: speechDet.present ? speechDet.reason : '你选的是画外旁白' } : combineSpeech(speechDet, an?.narration));
       // 2.2 视频类型（D100）：用户没选、确认页也还没认完的，这里在后台补认一次（和后面的看图同时跑，看穿搭之前收）
       const vtypeJob = onceStep(ctx, 'videoType', async () => resolveVideoType(S, ctx, { p, bm, sentences, meta, sourceKey: manifest.sourceKey, srcFile: await shared.getOrNull(manifest.sourceKey) }));
       vtypeJob.catch(() => {});
+      // 2.2.1 人物有没有在开口（D107）：有人说话的才看；看不出来不挡流程，照「人在说」做
+      const speakerJob = vtypeJob.then((v) => (v?.key === 'outfit' || !sentences.length || !(speechDet.present || timeline0(S, p)) ? null : onceStep(ctx, 'speaker', async () => {
+        const got = (j(S.db.get('SELECT item FROM benchmarks WHERE id=?', bm.id)?.item, {}) || {}).videoTypeAuto?.speaker;
+        if (got) return got;
+        try { return await detectSpeaker(S, ctx, { srcFile: await shared.getOrNull(manifest.sourceKey), sentences, durationSec: meta.duration, label: '看原视频', free: false }); }
+        catch (e) { if ([ERR.CANCELLED, ERR.INSUFFICIENT_CREDITS, ERR.CREDIT_CAP].includes(e?.code)) throw e; ctx.warn(`没看出人物有没有开口，按「人在说」做：${e.message}`); return null; }
+      })));
+      speakerJob.catch(() => {}); shared.hold(speakerJob);
 
       // 2.3 已经定为卡点变装的：看穿搭（整条里最慢的一次看图）只要原片画面，不用等逐镜头看图看完，现在就起头（2026-12-25，D103）。
       //     镜头太多、要靠穿搭描述挑帧的不提前（canLookEarly）。用自己的一份原片副本：主链路中途出错会清掉共用的那份，
@@ -653,30 +679,35 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       //     只依赖原片和「这次用到第几秒」，不依赖看图 / 拆解结果。2026-12-22 提速：原来排在所有步骤的最后串行跑，
       //     动辄好几分钟（往往比前面加起来还长）；现在和分轨一样先起头，与看图 / 风格锚 / 穿搭 / 拆解同时跑，拼分镜前再收。
       //     用 onceStep 防止主链路在后面抛错、任务重试时再跑一遍（重复扣 OCR 的钱）。
+      //     2026-12-25（D107）：AI 改写文案的口播 / 画外旁白也走无字版（原来只有用自己稿子的才走，AI 改写的字幕样式和原片对不上）。
+      //     要等视频类型认出来才知道是不是口播，所以等它；最后发现人物出镜不够、还是走配音的，下面收结果时改回去。
+      const canPlan = S.cfg.video?.speechTextMode !== 'model';
+      const aiPlan = !timeline && canPlan && S.cfg.video?.speechAi !== false && ['', 'plan'].includes(S.project(p.id).settings?.textMode || '') && S.cfg.textRenderMode !== 'model';
+      const planJob = timeline ? Promise.resolve(canPlan) : aiPlan ? vtypeJob.then((v) => v?.key === 'voice' || (v?.key === 'talk' && speechDet.present)) : Promise.resolve(false);
+      planJob.catch(() => {});
+      // 上一条已经记过、用到的长度也一样 → 直接用（这一步要逐帧读字，最慢能到好几分钟）
+      const prevOv = ctx.getStep('overlays_prev');
+      const startOverlays = () => onceStep(ctx, 'overlays', async () => {
+        if (prevOv?.data && Math.abs(prevOv.useLen - useLen) < 0.02) return prevOv.data;
+        const dir = S.tmpDir('overlays');
+        try {
+          gate.check();
+          // 2026-12-22（取消）：recordOverlays 在 text-plan.js 不归这里改；先传一个可选的 aborted 回调（等那边接入），
+          // 同时在本地给 S 套一层「取消后不再发新 LLM 请求」的保护（Object.create 继承，不复制 S）。在途请求打断不了，
+          // 但后续批次 / OCR 帧会在发出前就被拦下，不再花钱。aborted 后抛 CancelledError（不让半成品落成 done 检查点）。
+          const sGuard = Object.create(S);
+          sGuard.llm = (c, promptId, params, opts) => { gate.check(); return S.llm(c, promptId, params, opts); };
+          const res = await recordOverlays(sGuard, ctx, { src: await shared.get(manifest.sourceKey), end: useLen, dir, aborted: gate.isAborted });
+          if (gate.isAborted()) throw new CancelledError();
+          return res;
+        }
+        catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; ctx.warn(`原片上的字没精确记下来，按大概的位置擦字：${e.message}`); if (gate.isAborted()) throw new CancelledError(); return null; }
+        finally { S.rmTmp(dir); }
+      });
       let overlaysJob = null;
-      if (timeline && S.cfg.video?.speechTextMode !== 'model') {
-        S.patchSettings(p.id, { textMode: 'plan' });
-        // 上一条已经记过、用到的长度也一样 → 直接用（这一步要逐帧读字，最慢能到好几分钟）
-        const prevOv = ctx.getStep('overlays_prev');
-        overlaysJob = onceStep(ctx, 'overlays', async () => {
-          if (prevOv?.data && Math.abs(prevOv.useLen - useLen) < 0.02) return prevOv.data;
-          const dir = S.tmpDir('overlays');
-          try {
-            gate.check();
-            // 2026-12-22（取消）：recordOverlays 在 text-plan.js 不归这里改；先传一个可选的 aborted 回调（等那边接入），
-            // 同时在本地给 S 套一层「取消后不再发新 LLM 请求」的保护（Object.create 继承，不复制 S）。在途请求打断不了，
-            // 但后续批次 / OCR 帧会在发出前就被拦下，不再花钱。aborted 后抛 CancelledError（不让半成品落成 done 检查点）。
-            const sGuard = Object.create(S);
-            sGuard.llm = (c, promptId, params, opts) => { gate.check(); return S.llm(c, promptId, params, opts); };
-            const res = await recordOverlays(sGuard, ctx, { src: await shared.get(manifest.sourceKey), end: useLen, dir, aborted: gate.isAborted });
-            if (gate.isAborted()) throw new CancelledError();
-            return res;
-          }
-          catch (e) { if (e?.code === ERR.INSUFFICIENT_CREDITS || e?.code === ERR.CREDIT_CAP || e?.code === ERR.CANCELLED) throw e; ctx.warn(`原片上的字没精确记下来，按大概的位置擦字：${e.message}`); if (gate.isAborted()) throw new CancelledError(); return null; }
-          finally { S.rmTmp(dir); }
-        });
-        overlaysJob.catch(() => {}); // 先挂空 catch，等真正要结果时再 await（错误在那里抛）
-      }
+      if (timeline && canPlan) { S.patchSettings(p.id, { textMode: 'plan' }); overlaysJob = startOverlays(); }
+      else if (aiPlan) overlaysJob = planJob.then((yes) => { if (!yes) return null; S.patchSettings(p.id, { textMode: 'plan' }); return startOverlays(); });
+      overlaysJob?.catch(() => {}); // 先挂空 catch，等真正要结果时再 await（错误在那里抛）
 
       // 3. 视觉逐镜头标注（2026-12-21 提速：原来 for 循环一个镜头一个 await，镜头多的片子线性变慢）
       ctx.progress(0.4, '正在看原视频');
@@ -726,7 +757,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       //            现在三步一起发出去，省掉一整段等待。
       ctx.progress(0.86, '正在看原视频');
       // 2026-12-23：先用专用 OCR 把标题 / 花字的框校准，再量出现时间；去字、加新标题都用这个框
-      const boxesP = ctx.step('textBoxes', async () => (S.project(p.id).settings?.textMode === 'plan' ? {} : calibrateTextBoxes(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate }))).then((bx) => {
+      const boxesP = ctx.step('textBoxes', async () => (await planJob.catch(() => false) || S.project(p.id).settings?.textMode === 'plan' ? {} : calibrateTextBoxes(S, ctx, { sourceKey: manifest.sourceKey, shots, srcFile: await shared.getOrNull(manifest.sourceKey), gate }))).then((bx) => {
         for (const [id, b] of Object.entries(bx || {})) {
           const [si, k] = id.slice(1).split('_').map(Number);
           const vt = shots.find((x) => x.index === si)?.vision?.texts?.[k];
@@ -826,11 +857,13 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 4.4.1 商品换物整条一次生成（D100）：选了 / 认成商品换物、原片没人对着镜头说话、也不是用自己的口播稿 → 不分段
       //       （有人对着镜头说话的照口播分段：一次生成超过 15~20 秒口播会乱）
       const vt = await vtypeJob;
-      const speechNow = timeline ? { present: true } : combineSpeech(speechDet, analysis?.narration);
+      const speechNow = speechResult(analysis, vt);
+      const speaker = await speakerJob;
+      if (vt?.key === 'voice' || speaker?.talking === false) ctx.log('人物没有开口，声音是画外旁白：新片里人物也不开口');
       const talkingNow = !!timeline || talkingHead({ narration: { present: speechNow.present }, shots });
       const productWhole = vt?.key === 'product' && !outfitWhole && !timeline && !talkingNow && S.cfg.video?.productWhole !== false;
       if (productWhole) ctx.log(`商品换物：整条一次生成（${meta.duration.toFixed(1)} 秒），不按内容分段`);
-      else if (vt?.key === 'product' && talkingNow && !outfitWhole) ctx.log('选的是商品换物，但原片有人对着镜头说话：按口播分段做');
+      else if (vt?.key === 'product' && talkingNow && !outfitWhole) ctx.log('选的是商品换物，但原片有人出镜、也有人声：按口播分段做');
 
       // 4.5 按 AI 认定的段落边界切生成段（这是分段真正该发生的地方）
       // 旧顺序是「先按 5 秒机械切段 → 再让 AI 看」，单镜头视频会被均分成一堆一模一样的小段，
@@ -847,7 +880,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
           : productWhole ? planProductChunks(shotsUse, useLen, { maxSec: S.cfg.video?.productWholeMaxSec ?? 45, minSec: S.cfg.video?.minGenSec ?? 2 })
           : planSemanticSegments(shotsUse, { parts, sentences: sentUse, total: useLen, max: SEMANTIC_MAX_SEC, min: SEMANTIC_MIN_SEC, hardCuts });
         // 口播作品（D95）：分段边界吸附到句子之间的停顿，不在一句话中间切（参考视频里不能带着下一句的开头）
-        const speech0 = timeline ? { present: true } : combineSpeech(speechDet, analysis?.narration);
+        const speech0 = speechNow;
         if (!outfitWhole && !productWhole && speech0.present && sentUse.length > 1 && plan.length > 1) {
           const before = plan.map((x) => `${x.start.toFixed(1)}-${x.end.toFixed(1)}`).join(' ');
           plan = snapSegmentsToSentences(plan, sentUse, { minSec: S.cfg.video?.minGenSec ?? 2, total: useLen, hardCuts });
@@ -855,16 +888,28 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
           if (after !== before) ctx.log(`口播：分段边界挪到句子说完的地方（${before} → ${after}）`);
         }
         // 用自己口播稿的作品：相邻段合并成大段（每段一次生成，接缝越少越顺；D97）
-        const chunkMax = S.cfg.video?.speechChunkMaxSec ?? 20;
-        if (!outfitWhole && timeline && plan.length > 1 && chunkMax > 0) {
+        // 2026-12-25（D107）：AI 改写的口播 / 画外旁白也一样（原来只有用自己稿子的才合并，16 秒的旁白被切在一个镜头中间，两截各生成各的，背景会跳）；
+        // 整条比上限只多一点点（≤ 2 秒）的不为这一点拆成两段——20 秒以内一次生成都是稳的
+        const chunkCfg = S.cfg.video?.speechChunkMaxSec ?? 20;
+        const chunkMax = chunkCfg > 0 && useLen <= chunkCfg + 2 ? useLen : chunkCfg;
+        // 画外旁白（D107）：声音由系统配，不用管句子停在哪，按镜头一段一段做
+        const shotwise = !outfitWhole && !productWhole && talkingNow && S.cfg.video?.speechAi !== false && voiceoverOf({ speaker }, { ...(S.project(p.id).settings || {}), ...(vt?.key ? { videoType: vt.key } : {}) }, S.cfg);
+        const chunky = !shotwise && !outfitWhole && !productWhole && (!!timeline || (talkingNow && S.cfg.video?.speechAi !== false));
+        if (shotwise) {
+          const parts0 = plan;
+          plan = planShotChunks(shotsUse, useLen, { maxSec: chunkCfg || 15 }).map((x) => { const o = parts0.find((y) => (x.start + x.end) / 2 >= y.start && (x.start + x.end) / 2 < y.end); return { ...x, ...(o?.part ? { part: o.part } : {}), ...(o?.purpose ? { purpose: o.purpose } : {}) }; });
+          const fades = shotsUse.filter((x) => x.fade).length;
+          ctx.log(`画外旁白：按镜头分成 ${plan.length} 段，一段一个画面${fades ? `；${fades} 处叠化转场合成时照原片重做` : ''}；旁白用系统配音，背景音乐用原片的`);
+        }
+        if (chunky && plan.length > 1 && chunkMax > 0) {
           const n0 = plan.length;
           plan = mergeSpeechChunks(plan, { maxSec: chunkMax });
-          if (plan.length < n0) ctx.log(`口播：${n0} 段合并成 ${plan.length} 大段（每段不超过 ${chunkMax} 秒，一段一次生成，接缝更少）`);
+          if (plan.length < n0) ctx.log(`口播：${n0} 段合并成 ${plan.length} 大段（每段不超过 ${Math.ceil(chunkMax)} 秒，一段一次生成，接缝更少）`);
         }
         // 太长的段在句子之间拆开（一次生成超过 20 秒口播容易乱，D98）
-        if (!outfitWhole && timeline && chunkMax > 0) {
+        if (chunky && chunkMax > 0) {
           const n1 = plan.length;
-          plan = splitLongChunks(plan, sentUse, { maxSec: chunkMax, minSec: SEMANTIC_MIN_SEC });
+          plan = splitLongChunks(plan, sentUse, { maxSec: chunkMax, minSec: SEMANTIC_MIN_SEC, shotCuts: shotsUse.slice(1).map((x) => x.start) });
           if (plan.length > n1) ctx.log(`口播：太长的段在句子之间拆开（${n1} → ${plan.length} 段，每段尽量不超过 ${chunkMax} 秒）`);
         }
         if (plan.length) {
@@ -887,7 +932,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
             gate.check(); // 2026-12-22（取消）：已取消 / 主链路终态失败时不再起新的切段
             ctx.progress(0.9 + 0.08 * (i / plan.length), `按内容切第 ${i + 1}/${plan.length} 段`);
             // 短于生成下限的段（卡点变装每套约 0.5 秒）：以这一段为中心从原片多取一截当参考，生成后只留这一段自己的时间
-            const win = refWindow(s, outfitTrim ? meta.duration : useLen, S.cfg.video?.minGenSec ?? 2);
+            const win = s.refStart != null ? { start: s.refStart, end: s.refEnd } : refWindow(s, outfitTrim ? meta.duration : useLen, S.cfg.video?.minGenSec ?? 2);
             if (win) { s.refStart = win.start; s.refEnd = win.end; }
             // 2026-12-22（A7 更细断点）：原来全部段挤在 semantic 一个检查点里，中途取消 / 出错重试要重切所有段（重编码 + 重传）；
             // 现在每段一个检查点（key 带段序号、边界、参考窗，分段边界若变了不会误用旧片段），切好的直接复用，幂等、不重复花费。
@@ -944,6 +989,11 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         ctx.progress(0.985, '正在记下原片上每条字的位置');
         overlays = await overlaysJob;
       }
+      // AI 改写的：人物出镜不到一半、或者最后判定没有口播 → 走配音 / 只配音乐，字还是按原来的做法叠
+      // 语音听错的同音字，用画面上的字幕改过来（改写文案、查重都看这份原话）
+      const { sentences: saidRight, fixed: saidFixed } = timeline ? { sentences, fixed: 0 } : fixByCaptions(sentences, overlays?.said || []);
+      if (saidFixed) ctx.log(`语音听错的字按画面字幕改了 ${saidFixed} 句：${saidRight.filter((x) => x.asrText).map((x) => `${x.asrText} → ${x.text}`).join(' / ')}`);
+      if (aiPlan && S.project(p.id).settings?.textMode === 'plan' && !(await planJob.catch(() => false) && talkingHead({ narration: { present: speechResult(analysis, vt).present }, shots }))) { S.patchSettings(p.id, { textMode: '' }); overlays = null; }
 
       // 5. 分镜（segments 已由上面的语义分段得到）
       // hasNarration=false 时下游（写文案 / 配音）一律不生成口播：客户选的是只有背景音乐的视频，就不能硬塞配音
@@ -955,7 +1005,7 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       // 兼容旧版（这里以前存的是 key 字符串；排队中的老任务恢复时可能是字符串）
       const bgm = typeof bgmStep === 'string' ? { key: bgmStep } : (bgmStep || { key: null });
       const bgmKey = bgm.key || null;
-      const speech = timeline ? { present: true, reason: '用你自己的口播稿', by: 'custom' } : combineSpeech(speechDet, analysis?.narration);
+      const speech = speechResult(analysis, vt);
       if (!speech.present && sentences.length) ctx.log(`按「没有口播」处理（${speech.reason}）：不写口播文案、不配音，成片只配背景音乐`);
       // 留给「再做一条」：这次按什么规则、什么类型看的，用到第几秒
       await ctx.step('read_meta', async () => ({ v: READ_VERSION, type: (await vtypeJob)?.key || '', useLen }));
@@ -963,15 +1013,16 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
         source: { itemId: item.id, durationSec: meta.duration, width: meta.width, height: meta.height, fps: meta.fps, hasAudio: meta.hasAudio, storageKey: manifest.sourceKey, coverKey: manifest.coverKey, bgmKey, bgmFallback: bgm.fallback || '', bgmCheckKey: bgm.checkKey || null },
         // 截短的作品：截点之后原片的字不要
         texts: collectTexts(shots).filter((t) => t.start < useLen).map((t) => ({ ...t, end: Math.min(t.end, useLen) })),
-        transcript: { provider: S.providers.asr.name, sentences: outfitTrim ? sentences.filter((x) => x.end <= useLen + 0.05) : sentences },
+        transcript: { provider: S.providers.asr.name, sentences: outfitTrim ? sentences.filter((x) => x.end <= useLen + 0.05) : saidRight },
         // 有没有人说话：写文案 / 配音 / 字幕都以它为准（hasAudio 只代表有音轨，不能拿来判断口播）
-        narration: { present: speech.present, reason: speech.reason, by: speech.by, coverage: speech.coverage ?? null, sentences: speech.sentences ?? sentences.length, charsPerSec: speech.charsPerSec ?? null },
+        narration: { present: speech.present, reason: speech.reason, by: speech.by, coverage: speech.coverage ?? null, sentences: speech.sentences ?? sentences.length, charsPerSec: speech.charsPerSec ?? null, ...(voiceKind?.gender ? { gender: voiceKind.gender } : {}) },
         shots, analysis, segments, looks,
         ...(outfitWhole ? { outfitWhole: true } : {}),
         ...(outfitTrim ? { outfitTrim: { from: outfitTrim.from, to: outfitTrim.to, cutAt: useLen, ...(have > looks.items.filter((x) => x.role !== '变装前').length ? { capped: true } : {}) } } : {}),
         ...(productWhole ? { productWhole: true } : {}),
         ...(timeline ? { timeline } : {}),
         ...(overlays ? { overlays } : {}),
+        ...(speaker ? { speaker } : {}),
         // 全片统一的风格锚：画质/剪辑气质/文字样式；旧的 4 个词（色调/光线/构图/氛围）作兜底
         styleAnchor: normalizeStyleAnchor(styleRes, analysis?.styleAnchor),
         createdAt: now(),
@@ -986,6 +1037,8 @@ async function runAnalyze(S, ctx, shared, gate = makeAbortGate(ctx)) {
       S.updateProject(p.id, { storyboard, stage: 'assets', look_map: null });
       S.emit(p.account_id, { type: 'project', projectId: p.id, fields: ['storyboard'] });
       ctx.progress(1, '原视频看好了');
+      // 参考视频擦字一段要两三分钟：现在就在后台先擦，写文案、配音的时候同时进行（D107）
+      try { (await import('./render.js')).prefetchClean(S, p.id); } catch (e) { ctx.log(`提前擦字没起头，做到那一段时再擦：${e.message}`); }
       return { shots: shots.length, segments: segments.length };
 }
 

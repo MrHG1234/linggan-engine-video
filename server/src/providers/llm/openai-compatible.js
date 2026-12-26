@@ -51,12 +51,12 @@ export function makeOpenAICompatible({ baseUrl, apiKey, keyName, stallTimeoutMs 
   return {
     name: providerName,
     /** chat({ system, user, images?, json, model }) → { text, data?, usage, cost } */
-    async chat({ system, user, images = [], json = false, model, temperature }) {
+    async chat({ system, user, images = [], json = false, model, temperature, maxTokens }) {
       const content = images.length
         ? [{ type: 'text', text: user }, ...images.flatMap((im, i) => [{ type: 'text', text: `\n【${im.label || `图${i + 1}`}】` }, { type: 'image_url', image_url: { url: im.url || im } }])]
         : user;
       const messages = [{ role: 'system', content: system }, { role: 'user', content }];
-      const res = await retry(() => once({ model, messages, json, temperature }), { retries: 2, baseMs: 3000, shouldRetry: (e) => e.retryable });
+      const res = await retry(() => once({ model, messages, json, temperature, maxTokens }), { retries: 2, baseMs: 3000, shouldRetry: (e) => e.retryable });
       if (json) {
         try { res.data = parseJson(res.text); }
         catch (e) {

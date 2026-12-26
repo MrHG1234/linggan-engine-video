@@ -135,14 +135,18 @@ const generators = {
   },
   overlayOcr() { return [{ bbox_2d: [150, 822, 850, 868], text: '模拟字幕' }, { bbox_2d: [520, 630, 700, 660], text: '原品牌' }, { bbox_2d: [520, 666, 900, 692], text: '原产品' }]; },
   productLocate() { return { box: [300, 500, 600, 700] }; },
-  speechScene() { return { scene: '明亮的现代办公室休息区，浅暖色墙面，人物身后是一排浅木色书架和几盆绿植，顶上是暖白色筒灯，背景自然虚化' }; },
+  speechScene(meta) { return { scenes: [{ images: Array.from({ length: meta.count || 1 }, (_, i) => i + 1), scene: '明亮的现代办公室休息区，浅暖色墙面，人物身后是一排浅木色书架和几盆绿植，顶上是暖白色筒灯，背景自然虚化' }] }; },
+  // D107：看嘴——模拟环境都当在说
+  qcConfirm() { return { items: [] }; },
+  anchorCheck() { return { person: 'model', hair: 'model', scene: 'new', broken: false, reason: '' }; },
+  speakerCheck(meta) { return { groups: (meta.times || []).map((_, i) => ({ n: i + 1, mouth: 'talking' })) }; },
   // 口播一段的字幕花字计划：按字幕段把新口播等分（只验证流程）
   speechSegPlan(meta) {
     const n = Math.max(1, (meta.intervals || []).length);
     const t = [...String(meta.speech || '').replace(/[，。！？、,.!?]/g, '')];
     const per = Math.ceil(t.length / n) || 1;
     const subs = (meta.intervals || []).length ? Array.from({ length: n }, (_, i) => ({ from: i + 1, to: i + 1, orig: `原字幕${i + 1}`, origHighlight: '', text: t.slice(i * per, (i + 1) * per).join(''), highlight: '' })).filter((x) => x.text) : [];
-    return { subtitles: subs, subtitleStyle: '白色粗体、细黑描边', highlightStyle: '亮黄色、大一号的粗体', subtitlePos: '整行居中，在画面约 78% 高度处', others: [{ orig: '旧品牌 旧产品', kind: '产品标签', style: '黄色字', where: '产品旁边', from: 0.5, to: 3, action: 'replace', text: meta.product?.name || '新产品' }], stickers: '', oldProduct: '原来的产品', show: '照原视频的拿法展示' };
+    return { subtitles: subs, subtitleStyle: '白色粗体、细黑描边', highlightStyle: '亮黄色、大一号的粗体', subtitlePos: '整行居中，在画面约 78% 高度处', others: [{ orig: '旧品牌 旧产品', kind: '产品标签', style: '黄色字', where: '产品旁边', from: 0.5, to: 3, action: 'replace', text: meta.product?.name || '新产品' }], stickers: '', hasProduct: true, oldProduct: '原来的产品', show: '照原视频的拿法展示' };
   },
   // 口播读音提示：模拟环境把数字和英文字母挑出来（读音随便给，只验证流程）
   speechReading(meta) {

@@ -283,7 +283,7 @@ test('OPT-A7-2 取消接线：analyzeHandler 建闸门并在终态失败时置�
   assert.match(bgm, /if \(e\?\.code === ERR\.CANCELLED\) throw e;\s*\/\/ 检查做不了就不敢用/, '转写前取消不落成「检查没完成」');
   assert.match(src, /separateBgm\(S, ctx, \{ manifest, meta, prefix, sentences, srcFile: await shared\.getOrNull\(manifest\.sourceKey\), gate \}\)/, 'bgmJob 传入闸门');
   // overlays：传 aborted 回调 + 本地 S.llm 守卫；aborted 后抛 CancelledError 不落成 done 检查点
-  const ov = src.slice(src.indexOf("overlaysJob = onceStep(ctx, 'overlays'"), src.indexOf('overlaysJob.catch'));
+  const ov = src.slice(src.indexOf("const startOverlays = () => onceStep(ctx, 'overlays'"), src.indexOf('overlaysJob?.catch'));
   assert.match(ov, /gate\.check\(\);\s*\n\s*\/\/ 2026-12-22（取消）/, 'overlays 起头前检查');
   assert.match(ov, /const sGuard = Object\.create\(S\);/, '用原型继承包一层 S，不复制 S');
   assert.match(ov, /sGuard\.llm = \(c, promptId, params, opts\) => \{ gate\.check\(\); return S\.llm\(c, promptId, params, opts\); \};/, '置位后不再发新的 LLM 请求（在途的拦不住）');

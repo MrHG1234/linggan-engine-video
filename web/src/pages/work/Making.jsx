@@ -134,7 +134,7 @@ function VoiceBlock({ p, open, onToggle, onVoice, noNarration }) {
               <Button size="sm" icon={Volume2} onClick={onVoice}>换声音</Button>
             </div>
             {/* 口播作品人物自己开口说（D92 / D95）：不再对口型 */}
-            <div className="row gap-2"><span className="chip on">{p.speechByModel ? '人物直接开口说 · 不对口型' : '对口型 · 默认开'}</span></div>
+            <div className="row gap-2"><span className="chip on">{p.voiceover ? '画外旁白 · 人物不开口' : p.speechByModel ? '人物直接开口说 · 不对口型' : '对口型 · 默认开'}</span></div>
           </div>
           {ok && lines.length > 0 && (
             <>
